@@ -1,0 +1,54 @@
+<section class="auth-page">
+  <div class="card">
+    <a routerLink="/" class="brand">
+      <span class="logo">🏠</span>
+      <span>PropertyProof</span>
+    </a>
+
+    <h2>Sign in</h2>
+    <p class="sub">
+      Sign in to manage the registry, submit on behalf of clients, or check on your application.
+    </p>
+
+    <form (submit)="submit(); $event.preventDefault()">
+      <label class="field">
+        <span>Email</span>
+        <input
+          type="email"
+          [(ngModel)]="email"
+          name="email"
+          placeholder="you@example.com"
+          autocomplete="email"
+        />
+      </label>
+
+      <label class="field">
+        <span>Password</span>
+        <input
+          type="password"
+          [(ngModel)]="password"
+          name="password"
+          placeholder="At least 12 characters"
+          autocomplete="current-password"
+        />
+      </label>
+
+      <button class="primary" [disabled]="busy()">
+        @if (busy()) { Working… } @else { Sign in }
+      </button>
+    </form>
+
+    <button type="button" class="ghost" [disabled]="busy()" (click)="connectWallet()">
+      Connect browser wallet
+    </button>
+
+    @if (error(); as e) {
+      <div class="alert err">{{ e }}</div>
+    }
+
+    <p class="link-row">
+      Don't have an account? <a routerLink="/signup">Sign up</a>
+    </p>
+
+  </div>
+</section>

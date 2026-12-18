@@ -1,0 +1,58 @@
+<section class="page">
+  <h2>Revision history</h2>
+  <p class="hint">View the complete, append-only chain of revisions for a property.</p>
+
+  <label class="field">
+    <span>Property ID</span>
+    <input type="text" [(ngModel)]="propertyId" placeholder="e.g. PLOT-001" />
+  </label>
+
+  <button (click)="load()" [disabled]="busy() || !propertyId">
+    {{ busy() ? 'Loading…' : 'Load history' }}
+  </button>
+
+  @if (error()) {
+    <div class="status err">{{ error() }}</div>
+  }
+
+  @if (currentOwner()) {
+    <div class="status ok">
+      Current owner: <code>{{ currentOwner() }}</code>
+    </div>
+  }
+
+  @if (history().length > 0) {
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Hash</th>
+          <th>Recorded owner</th>
+          <th>Submitter</th>
+          <th>Timestamp</th>
+          <th>Note</th>
+          <th>File</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (r of history(); track $index) {
+          <tr>
+            <td>{{ $index }}</td>
+            <td class="hash">{{ r.docHash }}</td>
+            <td class="addr">{{ r.recordedOwner }}</td>
+            <td class="addr">{{ r.submitter }}</td>
+            <td>{{ formatDate(r.timestamp) }}</td>
+            <td>{{ r.note }}</td>
+            <td>
+              @if (r.fileURL) {
+                <a [href]="r.fileURL" target="_blank" rel="noopener">Download</a>
+              } @else {
+                <span class="muted">—</span>
+              }
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  }
+</section>
