@@ -15,9 +15,13 @@ async function main() {
 
   // Write address + ABI into the Angular app for easy consumption.
   const artifact = await artifacts.readArtifact("PropertyProof");
+  const runtimeBytecodeHash = ethers.keccak256(artifact.deployedBytecode);
   const out = {
     address,
+    expectedAddress: address,
     abi: artifact.abi,
+    runtimeBytecodeHash,
+    runtimeBytecodeLength: (artifact.deployedBytecode.length - 2) / 2,
     chainId: 31337,
     network: "localhost",
   };

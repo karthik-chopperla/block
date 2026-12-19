@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: propertyproof_test
+      POSTGRES_USER: propertyproof
+      POSTGRES_PASSWORD: propertyproof_test_password
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U propertyproof -d propertyproof_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 20

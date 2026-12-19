@@ -1,5 +1,7 @@
 # PropertyProof
 
+# block
+
 A blockchain-backed land registry that solves the most expensive problem in real estate: **"is this deed real?"**
 
 Citizens, lawyers, banks, and journalists can independently verify any property document in 30 seconds — without trusting a central office, without storing the original file anywhere public, without MetaMask, and without paying gas. The govt registrar's office (Super Admin) is the source of truth, KYC'd lawyers can submit pending records on behalf of clients, and every revision is an append-only entry on-chain that no one — not even the contract author — can edit.

@@ -28,7 +28,7 @@
       {{ v.msg }}
       @if (v.kind !== 'err' && v.fileURL) {
         <div class="file-link">
-          <a [href]="v.fileURL" target="_blank" rel="noopener">Download original file</a>
+          <button type="button" class="link-button" (click)="download(v.fileURL!)">Download original file</button>
         </div>
       }
     </div>

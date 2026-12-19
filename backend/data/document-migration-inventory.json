@@ -1,0 +1,13 @@
+[
+  {
+    "fileURL": "http://localhost:4500/api/files/1234567890123-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+    "status": "unresolved",
+    "storageFilename": "1234567890123-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+    "reason": "unsafe or malformed filename"
+  },
+  {
+    "fileURL": "javascript:alert(1)",
+    "status": "unresolved",
+    "reason": "not an /api/files/ reference"
+  }
+]

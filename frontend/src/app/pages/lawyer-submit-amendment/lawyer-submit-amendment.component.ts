@@ -50,7 +50,7 @@ export class LawyerSubmitAmendmentComponent {
     this.busy.set(true);
     this.status.set(null);
     try {
-      const upload = await this.fileService.upload(file);
+      const upload = await this.fileService.upload(file, this.propertyId);
       if (upload.hash.toLowerCase() !== this.hash()!.toLowerCase()) {
         throw new Error('Upload hash mismatch — backend stored a different file.');
       }

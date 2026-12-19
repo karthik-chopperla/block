@@ -1,6 +1,7 @@
 import { Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ContractService, RevisionView } from '../../services/contract.service';
+import { FileService } from '../../services/file.service';
 
 @Component({
   selector: 'app-history',
@@ -11,6 +12,7 @@ import { ContractService, RevisionView } from '../../services/contract.service';
 })
 export class HistoryComponent {
   private contractService = inject(ContractService);
+  private fileService = inject(FileService);
 
   propertyId = '';
   busy = signal(false);
@@ -45,5 +47,11 @@ export class HistoryComponent {
 
   formatDate(unix: number): string {
     return new Date(unix * 1000).toLocaleString();
+  }
+
+  async download(fileURL: string) {
+    await this.fileService.downloadUrl(fileURL).catch((e: any) => {
+      this.error.set(e?.message ?? 'Document download denied.');
+    });
   }
 }

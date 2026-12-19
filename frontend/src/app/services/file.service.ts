@@ -1,10 +1,12 @@
 import { Injectable, inject } from '@angular/core';
 import { AuthService } from './auth.service';
+import { environment } from '../../environments/environment';
 
-const BACKEND_URL = 'http://localhost:4500';
+const BACKEND_URL = environment.backendUrl;
 
 export interface UploadResult {
   filename: string;
+  documentId: string;
   originalName: string;
   size: number;
   mimeType: string;
@@ -16,7 +18,7 @@ export interface UploadResult {
 export class FileService {
   private auth = inject(AuthService);
 
-  async upload(file: File): Promise<UploadResult> {
+  async upload(file: File, propertyId?: string, applicationId?: string): Promise<UploadResult> {
     if (file.type && file.type !== 'application/pdf') {
       throw new Error('Only PDF files are allowed.');
     }
@@ -29,6 +31,8 @@ export class FileService {
     }
     const fd = new FormData();
     fd.append('file', file);
+    if (propertyId) fd.append('propertyId', propertyId);
+    if (applicationId) fd.append('applicationId', applicationId);
     const res = await fetch(`${BACKEND_URL}/api/files/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${this.auth.getBackendToken()}` },
@@ -39,5 +43,27 @@ export class FileService {
       throw new Error(`Upload failed: ${res.status} ${text}`);
     }
     return (await res.json()) as UploadResult;
+  }
+
+  async download(documentId: string): Promise<void> {
+    const res = await fetch(`${BACKEND_URL}/api/documents/${encodeURIComponent(documentId)}`, {
+      headers: { Authorization: `Bearer ${this.auth.getBackendToken()}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Document download failed: ${res.status}`);
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = 'property-document.pdf';
+    link.click();
+    URL.revokeObjectURL(objectUrl);
+  }
+
+  async downloadUrl(fileURL: string): Promise<void> {
+    const match = /\/api\/documents\/([^/?#]+)$/.exec(fileURL);
+    if (!match) throw new Error('This is a legacy public document reference and is no longer downloadable.');
+    await this.download(match[1]);
   }
 }

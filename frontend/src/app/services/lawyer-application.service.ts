@@ -1,7 +1,8 @@
 import { Injectable, inject } from '@angular/core';
 import { AuthService } from './auth.service';
+import { environment } from '../../environments/environment';
 
-const BACKEND_URL = 'http://localhost:4500';
+const BACKEND_URL = environment.backendUrl;
 
 export type LawyerAppStatus = 'pending' | 'approved' | 'rejected';
 

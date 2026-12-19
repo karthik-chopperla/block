@@ -1,0 +1,9 @@
+[
+  {
+    "fileURL": "http://localhost:4500/api/files/1234567890123-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+    "expectedHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+    "fileURL": "javascript:alert(1)"
+  }
+]

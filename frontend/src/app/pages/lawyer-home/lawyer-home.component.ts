@@ -2,6 +2,7 @@ import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
 import { ContractService, PendingSubmissionView } from '../../services/contract.service';
+import { FileService } from '../../services/file.service';
 
 @Component({
   selector: 'app-lawyer-home',
@@ -13,6 +14,7 @@ import { ContractService, PendingSubmissionView } from '../../services/contract.
 export class LawyerHomeComponent implements OnInit {
   private contract = inject(ContractService);
   private auth = inject(AuthService);
+  private fileService = inject(FileService);
 
   all = signal<PendingSubmissionView[]>([]);
   busy = signal(true);
@@ -39,5 +41,11 @@ export class LawyerHomeComponent implements OnInit {
 
   formatDate(unix: number): string {
     return new Date(unix * 1000).toLocaleString();
+  }
+
+  async download(fileURL: string) {
+    await this.fileService.downloadUrl(fileURL).catch((e: any) => {
+      this.error.set(e?.message ?? 'Document download denied.');
+    });
   }
 }

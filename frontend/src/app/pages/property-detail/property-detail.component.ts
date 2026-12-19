@@ -1,6 +1,7 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { ContractService, RevisionView } from '../../services/contract.service';
+import { FileService } from '../../services/file.service';
 
 @Component({
   selector: 'app-property-detail',
@@ -12,6 +13,7 @@ import { ContractService, RevisionView } from '../../services/contract.service';
 export class PropertyDetailComponent implements OnInit {
   private route = inject(ActivatedRoute);
   private contract = inject(ContractService);
+  private fileService = inject(FileService);
 
   propertyId = signal<string>('');
   history = signal<RevisionView[]>([]);
@@ -51,5 +53,11 @@ export class PropertyDetailComponent implements OnInit {
 
   isZeroAddress(addr: string | null): boolean {
     return !addr || addr === '0x0000000000000000000000000000000000000000';
+  }
+
+  async download(fileURL: string) {
+    await this.fileService.downloadUrl(fileURL).catch((e: any) => {
+      this.error.set(e?.message ?? 'Document download denied.');
+    });
   }
 }

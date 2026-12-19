@@ -2,6 +2,7 @@ import { Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { HashService } from '../../services/hash.service';
 import { ContractService } from '../../services/contract.service';
+import { FileService } from '../../services/file.service';
 
 type Verdict =
   | { kind: 'ok'; msg: string; fileURL?: string }
@@ -18,6 +19,7 @@ type Verdict =
 export class VerifyComponent {
   private hashService = inject(HashService);
   private contractService = inject(ContractService);
+  private fileService = inject(FileService);
 
   propertyId = '';
   fileName = signal<string | null>(null);
@@ -65,5 +67,11 @@ export class VerifyComponent {
     } finally {
       this.busy.set(false);
     }
+  }
+
+  async download(fileURL: string) {
+    await this.fileService.downloadUrl(fileURL).catch((e: any) => {
+      this.verdict.set({ kind: 'err', msg: e?.message ?? 'Document download denied.' });
+    });
   }
 }

@@ -1,0 +1,51 @@
+[
+  {
+    "lawyerWallet": "0xe9e861156487f9b7ad363a46bfc35504db01297a",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:38:25.498Z",
+    "grantedBy": "0x8a0f60fab678b3a11ed806bf86c21b6a2518d3db"
+  },
+  {
+    "lawyerWallet": "0xf149c9f9cb4f84746b918ced7ae00bf83eea43ba",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:39:24.478Z",
+    "grantedBy": "0x783ba2dbf0ff10d40150114887738e6d6adc73b4"
+  },
+  {
+    "lawyerWallet": "0x0d1918b3967c9c47d7d93231ff4627693614bd31",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:40:22.619Z",
+    "grantedBy": "0xb8c725602c2633fad11c74d624087213ead1f7f9"
+  },
+  {
+    "lawyerWallet": "0x5ece11be78481a13876d8cbc74cedf10a8fa15b2",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:41:25.141Z",
+    "grantedBy": "0xb26e97f9d460078413b8f3a5734a3eabbbb428b6"
+  },
+  {
+    "lawyerWallet": "0xbc55add18274960149ac86994e58aa3d85f04a37",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:43:16.039Z",
+    "grantedBy": "0x0b8a72e6538a59aee0de06557edf7548eaa95914"
+  },
+  {
+    "lawyerWallet": "0x46fafe12efe75fa0ddd7859e78c596075de59533",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:44:57.939Z",
+    "grantedBy": "0x4eb6d6a7124d779fe2a053f5652bb4cba89988b5"
+  },
+  {
+    "lawyerWallet": "0x4a88cec2e14b0e7fc83d594eddaee220a28ebf70",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:47:32.915Z",
+    "grantedBy": "0x68d6108eafd801c85f44652a0c400edd8ca7b6bc"
+  },
+  {
+    "lawyerWallet": "0xdc82f05e89aebc0c16c24bc4ca1927b21778a2af",
+    "propertyId": "PLOT-A",
+    "grantedAt": "2026-12-19T11:51:10.895Z",
+    "grantedBy": "0x9025a813d8167498abfe48319b17668fb9b90381",
+    "revokedAt": "2026-12-19T11:51:11.079Z"
+  }
+]

@@ -6,8 +6,9 @@ import { rateLimit } from 'express-rate-limit';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { Contract, getAddress, JsonRpcProvider, isAddress, verifyMessage } from 'ethers';
+import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
 import { z } from 'zod';
+import { Pool } from 'pg';
 
 const PORT = Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
@@ -15,17 +16,69 @@ const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8545';
 const ROOT = __dirname;
 const contractMetadataPath = path.join(ROOT, '..', 'frontend', 'src', 'assets', 'PropertyProof.json');
 const contractMetadata = fs.existsSync(contractMetadataPath)
-  ? JSON.parse(fs.readFileSync(contractMetadataPath, 'utf-8')) as { address?: string }
+  ? JSON.parse(fs.readFileSync(contractMetadataPath, 'utf-8')) as { address?: string; expectedAddress?: string; runtimeBytecodeHash?: string }
   : {};
-const CONTRACT_ADDRESS = process.env.CONTRACT_ADDRESS ?? contractMetadata.address;
+const TRUSTED_CONTRACT_ADDRESS = process.env.TRUSTED_CONTRACT_ADDRESS
+  ?? contractMetadata.expectedAddress
+  ?? contractMetadata.address;
+const CONTRACT_ADDRESS = process.env.CONTRACT_ADDRESS ?? TRUSTED_CONTRACT_ADDRESS;
+const TRUSTED_RUNTIME_BYTECODE_HASH = process.env.TRUSTED_RUNTIME_BYTECODE_HASH
+  ?? contractMetadata.runtimeBytecodeHash;
 const ADMIN_ADDRESS = process.env.ADMIN_ADDRESS?.toLowerCase();
 const UPLOADS_DIR = path.join(ROOT, 'uploads');
 const DATA_DIR = path.join(ROOT, 'data');
 const APPS_FILE = path.join(DATA_DIR, 'lawyer-apps.json');
+const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
+const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
+const DATABASE_URL = process.env.DATABASE_URL;
+const NODE_ENV = process.env.NODE_ENV ?? 'development';
+const HOST = process.env.HOST
+  ?? (NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+const pool = DATABASE_URL
+  ? new Pool({
+      connectionString: DATABASE_URL,
+      ssl: process.env.DATABASE_SSL === 'true'
+        ? { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
+        : false,
+    })
+  : null;
+
+if (NODE_ENV === 'production') {
+  if (!DATABASE_URL) throw new Error('DATABASE_URL is required in production');
+  if (process.env.DATABASE_SSL !== 'true') throw new Error('DATABASE_SSL=true is required in production');
+  if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'true') {
+    throw new Error('DATABASE_SSL_REJECT_UNAUTHORIZED=true is required in production');
+  }
+  if (!process.env.TRUSTED_CONTRACT_ADDRESS || !process.env.TRUSTED_RUNTIME_BYTECODE_HASH) {
+    throw new Error('trusted contract deployment configuration is required in production');
+  }
+  if (!RPC_URL.startsWith('https://')) throw new Error('HTTPS RPC_URL is required in production');
+  if (process.env.TLS_TERMINATION !== 'reverse-proxy') {
+    throw new Error('TLS_TERMINATION=reverse-proxy is required in production');
+  }
+  if (!process.env.PUBLIC_FILE_ORIGIN?.startsWith('https://')) {
+    throw new Error('PUBLIC_FILE_ORIGIN must use HTTPS in production');
+  }
+  if (!process.env.PUBLIC_API_URL?.startsWith('https://')) {
+    throw new Error('PUBLIC_API_URL must use HTTPS in production');
+  }
+  if (process.env.CORS_ORIGINS?.split(',').some((origin) => origin.trim() === '*')) {
+    throw new Error('wildcard CORS is forbidden in production');
+  }
+  if (!process.env.CORS_ORIGINS) {
+    throw new Error('CORS_ORIGINS is required in production');
+  }
+}
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(APPS_FILE)) fs.writeFileSync(APPS_FILE, '[]');
+if (!fs.existsSync(DOCUMENTS_FILE)) fs.writeFileSync(DOCUMENTS_FILE, '[]', { mode: 0o600 });
+if (!fs.existsSync(OWNERSHIP_FILE)) fs.writeFileSync(
+  OWNERSHIP_FILE,
+  JSON.stringify({ lastProcessedBlock: 0, reconciledAt: null, ownership: {} }, null, 2),
+  { mode: 0o600 },
+);
 
 type AppStatus = 'pending' | 'approved' | 'rejected';
 
@@ -43,33 +96,384 @@ interface LawyerApp {
   resolvedAt?: string;
 }
 
+interface DocumentRecord {
+  id: string;
+  storageFilename: string;
+  applicationId: string | null;
+  propertyId: string | null;
+  ownerWallet: string;
+  uploaderWallet: string;
+  contentHash: string;
+  originalName: string;
+  sizeBytes: number;
+  mimeType: string;
+  uploadedAt: string;
+}
+
 interface Session {
   address: string;
   expiresAt: number;
 }
 
+interface ApplicationsMutationResult<T> {
+  value: T;
+  status: number;
+}
+
 const challengeStore = new Map<string, { nonce: string; expiresAt: number }>();
 const sessionStore = new Map<string, Session>();
 
-function readApps(): LawyerApp[] {
-  try {
-    return JSON.parse(fs.readFileSync(APPS_FILE, 'utf-8')) as LawyerApp[];
-  } catch {
-    return [];
+function tokenHash(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+async function createSession(token: string, address: string, expiresAt: number): Promise<void> {
+  if (pool) {
+    await pool.query(
+      `INSERT INTO auth_sessions (token_hash, wallet_address, expires_at)
+       VALUES ($1, $2, to_timestamp($3 / 1000.0))
+       ON CONFLICT (token_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+      [tokenHash(token), address, expiresAt],
+    );
+    return;
+  }
+  sessionStore.set(token, { address, expiresAt });
+}
+
+async function getSession(token: string): Promise<Session | undefined> {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT wallet_address, expires_at
+         FROM auth_sessions
+        WHERE token_hash = $1 AND expires_at > now()`,
+      [tokenHash(token)],
+    );
+    if (!result.rows[0]) return undefined;
+    return {
+      address: result.rows[0].wallet_address,
+      expiresAt: new Date(result.rows[0].expires_at).getTime(),
+    };
+  }
+  return sessionStore.get(token);
+}
+
+async function revokeSession(token: string): Promise<void> {
+  if (pool) {
+    await pool.query('DELETE FROM auth_sessions WHERE token_hash = $1', [tokenHash(token)]);
+    return;
+  }
+  sessionStore.delete(token);
+}
+
+async function cleanupExpiredSessions(): Promise<void> {
+  if (pool) {
+    await pool.query('DELETE FROM auth_sessions WHERE expires_at <= now()');
+  } else {
+    for (const [token, session] of sessionStore) {
+      if (session.expiresAt < Date.now()) sessionStore.delete(token);
+    }
   }
 }
 
-let writing = Promise.resolve();
-function writeApps(apps: LawyerApp[]): Promise<void> {
-  writing = writing.then(
-    () =>
-      new Promise<void>((resolve, reject) => {
-        fs.writeFile(APPS_FILE, JSON.stringify(apps, null, 2), (err) =>
-          err ? reject(err) : resolve(),
-        );
-      }),
+function readApps(): LawyerApp[] {
+  if (!fs.existsSync(APPS_FILE)) {
+    throw new Error('application storage file missing');
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(APPS_FILE, 'utf-8');
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : 'unknown';
+    console.error('application storage read failed', code);
+    throw new Error('application storage unreadable');
+  }
+  if (!raw.trim()) {
+    throw new Error('application storage is empty');
+  }
+  let apps: unknown;
+  try {
+    apps = JSON.parse(raw);
+  } catch (error) {
+    console.error('application storage contains invalid JSON');
+    throw new Error('application storage is corrupted');
+  }
+  if (!Array.isArray(apps)) {
+    throw new Error('application storage is invalid');
+  }
+  return apps as LawyerApp[];
+}
+
+function readDocuments(): DocumentRecord[] {
+  if (!fs.existsSync(DOCUMENTS_FILE)) throw new Error('document registry missing');
+  let raw: string;
+  try {
+    raw = fs.readFileSync(DOCUMENTS_FILE, 'utf-8');
+  } catch {
+    throw new Error('document registry unreadable');
+  }
+  if (!raw.trim()) throw new Error('document registry empty');
+  const docs = JSON.parse(raw);
+  if (!Array.isArray(docs)) throw new Error('document registry invalid');
+  return docs as DocumentRecord[];
+}
+
+function writeDocuments(docs: DocumentRecord[]): void {
+  const tempFile = `${DOCUMENTS_FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tempFile, JSON.stringify(docs, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tempFile, DOCUMENTS_FILE);
+    fs.chmodSync(DOCUMENTS_FILE, 0o600);
+  } catch (error) {
+    if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+    throw error;
+  }
+}
+
+async function createDocumentRecord(document: DocumentRecord): Promise<void> {
+  if (pool) {
+    await pool.query(
+      `INSERT INTO documents
+       (id, storage_filename, application_id, property_id, owner_wallet, uploader_wallet,
+        content_hash, original_name, size_bytes, mime_type, uploaded_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        document.id,
+        document.storageFilename,
+        document.applicationId,
+        document.propertyId,
+        document.ownerWallet,
+        document.uploaderWallet,
+        document.contentHash,
+        document.originalName,
+        document.sizeBytes,
+        document.mimeType,
+        document.uploadedAt,
+      ],
+    );
+    return;
+  }
+  const docs = readDocuments();
+  docs.push(document);
+  writeDocuments(docs);
+}
+
+async function getDocumentRecord(documentId: string): Promise<DocumentRecord | null> {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT id, storage_filename, application_id, property_id, owner_wallet,
+              uploader_wallet, content_hash, original_name, size_bytes, mime_type, uploaded_at
+         FROM documents
+        WHERE id = $1`,
+      [documentId],
+    );
+    if (!result.rows[0]) return null;
+    const row = result.rows[0];
+    return {
+      id: row.id,
+      storageFilename: row.storage_filename,
+      applicationId: row.application_id,
+      propertyId: row.property_id,
+      ownerWallet: row.owner_wallet,
+      uploaderWallet: row.uploader_wallet,
+      contentHash: row.content_hash,
+      originalName: row.original_name,
+      sizeBytes: Number(row.size_bytes),
+      mimeType: row.mime_type,
+      uploadedAt: row.uploaded_at.toISOString(),
+    };
+  }
+  return readDocuments().find((document) => document.id === documentId) ?? null;
+}
+
+const ACCESS_ASSIGNMENTS_FILE = path.join(DATA_DIR, 'document-access.json');
+if (!fs.existsSync(ACCESS_ASSIGNMENTS_FILE)) fs.writeFileSync(ACCESS_ASSIGNMENTS_FILE, '[]', { mode: 0o600 });
+
+interface LawyerDocumentAssignment {
+  lawyerWallet: string;
+  applicationId?: string;
+  propertyId?: string;
+  grantedAt: string;
+  grantedBy: string;
+  revokedAt?: string;
+}
+
+function readDocumentAssignments(): LawyerDocumentAssignment[] {
+  try {
+    const raw = fs.readFileSync(ACCESS_ASSIGNMENTS_FILE, 'utf-8');
+    const value = JSON.parse(raw);
+    return Array.isArray(value) ? value as LawyerDocumentAssignment[] : [];
+  } catch {
+    throw new Error('document assignment registry unavailable');
+  }
+}
+
+async function isDocumentLawyerAssigned(
+  lawyerWallet: string,
+  document: DocumentRecord,
+): Promise<boolean> {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT 1
+         FROM document_access_assignments
+        WHERE lower(lawyer_wallet) = lower($1)
+          AND revoked_at IS NULL
+          AND (
+            ($2::varchar IS NOT NULL AND application_id = $2)
+            OR ($3::varchar IS NOT NULL AND property_id = $3)
+          )
+        LIMIT 1`,
+      [lawyerWallet, document.applicationId, document.propertyId],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+  return readDocumentAssignments().some((assignment) =>
+    !assignment.revokedAt &&
+    assignment.lawyerWallet.toLowerCase() === lawyerWallet.toLowerCase() &&
+    (
+      (!!assignment.applicationId && assignment.applicationId === document.applicationId) ||
+      (!!assignment.propertyId && assignment.propertyId === document.propertyId)
+    ),
   );
-  return writing;
+}
+
+function appRowToLawyerApp(row: any): LawyerApp {
+  return {
+    id: row.id,
+    fullName: row.full_name,
+    email: row.email,
+    walletAddress: row.wallet_address,
+    barLicenseNumber: row.bar_license_number,
+    jurisdiction: row.jurisdiction,
+    reason: row.reason,
+    status: row.status,
+    rejectReason: row.reject_reason ?? undefined,
+    submittedAt: row.submitted_at.toISOString(),
+    resolvedAt: row.resolved_at ? row.resolved_at.toISOString() : undefined,
+  };
+}
+
+async function readAppsDatabase(): Promise<LawyerApp[]> {
+  if (!pool) return readApps();
+  const result = await pool.query(
+    `SELECT id, full_name, email, wallet_address, bar_license_number, jurisdiction,
+            reason, status, reject_reason, submitted_at, resolved_at
+       FROM lawyer_applications
+       ORDER BY submitted_at ASC`,
+  );
+  return result.rows.map(appRowToLawyerApp);
+}
+
+function createApplicationBackup(): string | null {
+  if (!fs.existsSync(APPS_FILE)) return null;
+  const backupDir = path.join(DATA_DIR, 'backups');
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const backupFile = path.join(
+    backupDir,
+    `lawyer-apps-${new Date().toISOString().replace(/[:.]/g, '-')}.json`,
+  );
+  fs.copyFileSync(APPS_FILE, backupFile);
+  fs.chmodSync(backupFile, 0o600);
+  return backupFile;
+}
+
+let applicationsMutation = Promise.resolve();
+
+function atomicWriteApps(apps: LawyerApp[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let backupFile: string | null = null;
+    try {
+      backupFile = createApplicationBackup();
+    } catch (error) {
+      reject(new Error('could not create application backup'));
+      return;
+    }
+    const tempFile = `${APPS_FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tempFile, JSON.stringify(apps, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tempFile, APPS_FILE);
+      fs.chmodSync(APPS_FILE, 0o600);
+      resolve();
+    } catch (error) {
+      try {
+        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+      } catch {
+        // Preserve the original write failure.
+      }
+      reject(error);
+    }
+  });
+}
+
+async function mutateApplications(
+  mutation: (apps: LawyerApp[]) => { value: unknown; status: number } | Promise<{ value: unknown; status: number }>,
+): Promise<ApplicationsMutationResult<unknown>> {
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('LOCK TABLE lawyer_applications IN SHARE ROW EXCLUSIVE MODE');
+      const result = await client.query(
+        `SELECT id, full_name, email, wallet_address, bar_license_number, jurisdiction,
+                reason, status, reject_reason, submitted_at, resolved_at
+           FROM lawyer_applications
+           ORDER BY submitted_at ASC
+           FOR UPDATE`,
+      );
+      const apps = result.rows.map(appRowToLawyerApp);
+      const mutationResult = await mutation(apps);
+      for (const app of apps) {
+        await client.query(
+          `INSERT INTO lawyer_applications
+             (id, full_name, email, wallet_address, bar_license_number, jurisdiction,
+              reason, status, reject_reason, submitted_at, resolved_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT (id) DO UPDATE SET
+             full_name=EXCLUDED.full_name,
+             email=EXCLUDED.email,
+             wallet_address=EXCLUDED.wallet_address,
+             bar_license_number=EXCLUDED.bar_license_number,
+             jurisdiction=EXCLUDED.jurisdiction,
+             reason=EXCLUDED.reason,
+             status=EXCLUDED.status,
+             reject_reason=EXCLUDED.reject_reason,
+             submitted_at=EXCLUDED.submitted_at,
+             resolved_at=EXCLUDED.resolved_at`,
+          [
+            app.id,
+            app.fullName,
+            app.email,
+            app.walletAddress,
+            app.barLicenseNumber,
+            app.jurisdiction,
+            app.reason,
+            app.status,
+            app.rejectReason ?? null,
+            app.submittedAt,
+            app.resolvedAt ?? null,
+          ],
+        );
+      }
+      await client.query('COMMIT');
+      return mutationResult;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  const operation = applicationsMutation.then(async () => {
+    const apps = readApps();
+    const result = await mutation(apps);
+    await atomicWriteApps(apps);
+    return result;
+  });
+  applicationsMutation = operation.then(
+    () => undefined,
+    () => undefined,
+  );
+  return operation;
 }
 
 const storage = multer.diskStorage({
@@ -105,11 +509,17 @@ function getBearerToken(req: Request): string | null {
   return header.slice('Bearer '.length).trim() || null;
 }
 
-function requireSession(req: Request, res: Response, next: NextFunction): void {
+async function requireSession(req: Request, res: Response, next: NextFunction): Promise<void> {
   const token = getBearerToken(req);
-  const session = token ? sessionStore.get(token) : undefined;
+  let session: Session | undefined;
+  try {
+    session = token ? await getSession(token) : undefined;
+  } catch {
+    res.status(503).json({ error: 'session storage unavailable' });
+    return;
+  }
   if (!token || !session || session.expiresAt < Date.now()) {
-    if (token) sessionStore.delete(token);
+    if (token) await revokeSession(token).catch(() => undefined);
     res.status(401).json({ error: 'authentication required' });
     return;
   }
@@ -118,12 +528,14 @@ function requireSession(req: Request, res: Response, next: NextFunction): void {
 }
 
 async function isAdminAddress(address: string): Promise<boolean> {
-  if (ADMIN_ADDRESS) return address.toLowerCase() === ADMIN_ADDRESS;
+  const runtimeAdminAddress = process.env.ADMIN_ADDRESS?.toLowerCase();
+  if (runtimeAdminAddress) return address.toLowerCase() === runtimeAdminAddress;
   if (!CONTRACT_ADDRESS) return false;
 
   const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
   const network = await provider.getNetwork();
   if (network.chainId !== CHAIN_ID) return false;
+  if (!await isTrustedContractAddress(provider)) return false;
   const contract = new Contract(CONTRACT_ADDRESS, ['function superAdmin() view returns (address)'], provider);
   return String(await contract['superAdmin']()).toLowerCase() === address.toLowerCase();
 }
@@ -133,8 +545,221 @@ async function isLawyerAddress(address: string): Promise<boolean> {
   const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
   const network = await provider.getNetwork();
   if (network.chainId !== CHAIN_ID) return false;
+  if (!await isTrustedContractAddress(provider)) return false;
   const contract = new Contract(CONTRACT_ADDRESS, ['function isLawyer(address) view returns (bool)'], provider);
   return Boolean(await contract['isLawyer'](address));
+}
+
+async function isTrustedContractAddress(provider: JsonRpcProvider): Promise<boolean> {
+  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return false;
+  if (!isAddress(CONTRACT_ADDRESS) || !isAddress(TRUSTED_CONTRACT_ADDRESS)) return false;
+  if (getAddress(CONTRACT_ADDRESS).toLowerCase() !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()) return false;
+  const code = await provider.getCode(TRUSTED_CONTRACT_ADDRESS);
+  if (!code || code === '0x') return false;
+  return keccak256(code).toLowerCase() === TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase();
+}
+
+async function getTrustedContractRead(): Promise<Contract | null> {
+  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return null;
+  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
+  const network = await provider.getNetwork();
+  if (network.chainId !== CHAIN_ID) return null;
+  if (!await isTrustedContractAddress(provider)) return null;
+  return new Contract(
+    CONTRACT_ADDRESS,
+    ['function currentOwner(string) view returns (address)'],
+    provider,
+  );
+}
+
+async function getVerifiedCurrentOwner(propertyId: string): Promise<string | null> {
+  const contract = await getTrustedContractRead();
+  if (!contract) return null;
+  try {
+    const owner = await contract['currentOwner'](propertyId);
+    if (!isAddress(owner) || owner === '0x0000000000000000000000000000000000000000') {
+      return null;
+    }
+    return getAddress(owner).toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+interface OwnershipSyncState {
+  lastProcessedBlock: number;
+  reconciledAt: string | null;
+  canonicalBlockHash: string | null;
+  canonicalBlockHashes: Record<string, string>;
+  ownership: Record<string, { owner: string; blockNumber: number; transactionHash: string; logIndex: number }>;
+}
+
+function readOwnershipSyncState(): OwnershipSyncState {
+  try {
+    const raw = fs.readFileSync(OWNERSHIP_FILE, 'utf-8');
+    const value = JSON.parse(raw);
+    if (!value || typeof value.ownership !== 'object') {
+      throw new Error('invalid ownership sync state');
+    }
+    if (!value.canonicalBlockHashes || typeof value.canonicalBlockHashes !== 'object') {
+      value.canonicalBlockHashes = {};
+    }
+    if (!value.canonicalBlockHash) value.canonicalBlockHash = null;
+    return value as OwnershipSyncState;
+  } catch {
+    throw new Error('ownership synchronization unavailable');
+  }
+}
+
+async function reconcileOwnership(propertyIds: string[]): Promise<void> {
+  const contract = await getTrustedContractRead();
+  if (!contract) throw new Error('trusted contract unavailable');
+  const state = readOwnershipSyncState();
+  for (const propertyId of propertyIds) {
+    const owner = await contract['currentOwner'](propertyId);
+    if (!isAddress(owner) || owner === '0x0000000000000000000000000000000000000000') {
+      continue;
+    }
+    state.ownership[propertyId] = {
+      owner: getAddress(owner).toLowerCase(),
+      blockNumber: state.lastProcessedBlock,
+      transactionHash: '0x0',
+      logIndex: 0,
+    };
+  }
+  state.reconciledAt = new Date().toISOString();
+  fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
+export interface OwnershipSyncResult {
+  startBlock: number;
+  finalizedBlock: number;
+  processedEvents: number;
+  reorganizationDetected: boolean;
+}
+
+export async function synchronizeOwnershipEvents(
+  confirmationDepth: number = Number(process.env.OWNERSHIP_CONFIRMATION_DEPTH ?? 12),
+  maxRange: number = Number(process.env.OWNERSHIP_SYNC_MAX_RANGE ?? 500),
+): Promise<OwnershipSyncResult> {
+  const contract = await getTrustedContractRead();
+  if (!contract) throw new Error('trusted contract unavailable');
+  const provider = contract.runner?.provider as JsonRpcProvider | undefined;
+  if (!provider) throw new Error('RPC provider unavailable');
+  const state = readOwnershipSyncState();
+  const latest = await provider.getBlockNumber();
+  const finalizedBlock = Math.max(0, latest - Math.max(1, confirmationDepth));
+  const startBlock = state.lastProcessedBlock + 1;
+  if (startBlock > finalizedBlock) {
+    return {
+      startBlock,
+      finalizedBlock,
+      processedEvents: 0,
+      reorganizationDetected: false,
+    };
+  }
+
+  const endBlock = Math.min(finalizedBlock, startBlock + Math.max(1, maxRange) - 1);
+  let reorganizationDetected = false;
+  let processedEvents = 0;
+
+  for (let blockNumber = startBlock; blockNumber <= endBlock; blockNumber++) {
+    const canonicalBlock = await provider.getBlock(blockNumber);
+    if (!canonicalBlock?.hash) {
+      throw new Error(`canonical block unavailable: ${blockNumber}`);
+    }
+    const storedHash = state.canonicalBlockHashes[String(blockNumber)]
+      ?? (blockNumber === state.lastProcessedBlock ? state.canonicalBlockHash : null);
+    if (storedHash && canonicalBlock.hash !== storedHash) {
+      reorganizationDetected = true;
+      state.lastProcessedBlock = Math.max(0, blockNumber - 1);
+      state.canonicalBlockHash = null;
+      fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+      break;
+    }
+  }
+
+  if (!reorganizationDetected) {
+    const eventFilter = contract.filters['OwnershipTransferred']();
+    const events = await contract.queryFilter(eventFilter, startBlock, endBlock);
+    const seen = new Set<string>();
+    for (const event of events) {
+      const typedEvent = event as unknown as {
+        args?: { propertyId?: unknown; to?: unknown };
+        log?: { transactionHash: string; index: number; blockNumber: number };
+        transactionHash?: string;
+        logIndex?: number;
+        blockNumber?: number;
+      };
+      const log = typedEvent.log ?? {
+        transactionHash: typedEvent.transactionHash ?? '',
+        index: typedEvent.logIndex ?? 0,
+        blockNumber: typedEvent.blockNumber ?? 0,
+      };
+      const id = `${log.transactionHash}:${log.index}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!typedEvent.args) continue;
+      const propertyId = String(typedEvent.args.propertyId);
+      const owner = getAddress(String(typedEvent.args.to)).toLowerCase();
+      const canonicalEventBlock = await provider.getBlock(log.blockNumber);
+      const canonicalEventHash = canonicalEventBlock?.hash ?? '0x0';
+      state.ownership[propertyId] = {
+        owner,
+        blockNumber: log.blockNumber,
+        transactionHash: log.transactionHash,
+        logIndex: log.index,
+      };
+      if (pool) {
+        await pool.query(
+          `INSERT INTO ownership_event_dedup
+           (transaction_hash, log_index, block_number, property_id, owner_wallet, block_hash)
+           VALUES ($1,$2,$3,$4,$5,$6)
+           ON CONFLICT (transaction_hash, log_index) DO NOTHING`,
+          [
+            log.transactionHash,
+            log.index,
+            log.blockNumber,
+            propertyId,
+            owner,
+            canonicalEventHash,
+          ],
+        ).catch(() => undefined);
+      }
+      processedEvents++;
+    }
+
+    const canonicalEndBlock = await provider.getBlock(endBlock);
+    state.canonicalBlockHashes[String(endBlock)] = canonicalEndBlock?.hash ?? '0x0';
+    state.lastProcessedBlock = endBlock;
+    state.canonicalBlockHash = canonicalEndBlock?.hash ?? null;
+    state.reconciledAt = new Date().toISOString();
+    fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  }
+
+  return { startBlock, finalizedBlock, processedEvents, reorganizationDetected };
+}
+
+export function documentOwnershipPolicy(
+  sessionAddress: string,
+  document: DocumentRecord,
+  currentOwner: string | null,
+  administrator: boolean,
+  assignedLawyer: boolean,
+): {
+  allowed: boolean;
+  reason: 'uploader' | 'current_owner' | 'administrator' | 'assigned_lawyer' | 'denied';
+} {
+  const address = sessionAddress.toLowerCase();
+  if (address === document.uploaderWallet.toLowerCase()) {
+    return { allowed: true, reason: 'uploader' };
+  }
+  if (currentOwner && address === currentOwner.toLowerCase()) {
+    return { allowed: true, reason: 'current_owner' };
+  }
+  if (administrator) return { allowed: true, reason: 'administrator' };
+  if (assignedLawyer) return { allowed: true, reason: 'assigned_lawyer' };
+  return { allowed: false, reason: 'denied' };
 }
 
 async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -170,6 +795,14 @@ const allowedOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:4200,http:
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && !allowedOrigins.includes(origin)) {
+    res.status(403).json({ error: 'origin not allowed' });
+    return;
+  }
+  next();
+});
 app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) callback(null, true);
@@ -191,6 +824,7 @@ const authLimiter = rateLimit({
   limit: 30,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test',
 });
 app.use('/api', apiLimiter);
 
@@ -223,7 +857,7 @@ const verifySchema = z.object({
   signature: z.string().min(1),
 });
 
-app.post('/api/auth/verify', authLimiter, (req: Request, res: Response) => {
+app.post('/api/auth/verify', authLimiter, async (req: Request, res: Response) => {
   const parsed = verifySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid authentication payload' });
 
@@ -250,8 +884,26 @@ app.post('/api/auth/verify', authLimiter, (req: Request, res: Response) => {
 
   challengeStore.delete(address);
   const token = crypto.randomBytes(32).toString('base64url');
-  sessionStore.set(token, { address, expiresAt: Date.now() + 60 * 60 * 1000 });
+  try {
+    await createSession(token, address, Date.now() + 60 * 60 * 1000);
+  } catch {
+    res.status(503).json({ error: 'session storage unavailable' });
+    return;
+  }
   res.json({ token, address, expiresIn: 3600 });
+});
+
+app.post('/api/auth/logout', authLimiter, async (req: Request, res: Response) => {
+  const token = getBearerToken(req);
+  if (token) {
+    try {
+      await revokeSession(token);
+    } catch {
+      res.status(503).json({ error: 'session storage unavailable' });
+      return;
+    }
+  }
+  res.json({ loggedOut: true });
 });
 
 app.post('/api/files/upload', requireSession, (req: Request, res: Response, next: NextFunction) => {
@@ -276,29 +928,271 @@ app.post('/api/files/upload', requireSession, (req: Request, res: Response, next
   }
 
   const hash = sha256OfFile(filePath);
-  const urlOrigin = process.env.PUBLIC_FILE_ORIGIN ?? `http://localhost:${PORT}`;
-  const url = `${urlOrigin}/api/files/${req.file.filename}`;
-  res.json({
-    filename: req.file.filename,
+  const session = (req as Request & { session: Session }).session;
+  const documentId = crypto.randomUUID();
+  const applicationId = typeof req.body?.applicationId === 'string'
+    ? req.body.applicationId.slice(0, 255)
+    : null;
+  const propertyId = typeof req.body?.propertyId === 'string'
+    ? req.body.propertyId.slice(0, 255)
+    : null;
+  const document: DocumentRecord = {
+    id: documentId,
+    storageFilename: req.file.filename,
+    applicationId,
+    propertyId,
+    ownerWallet: session.address,
+    uploaderWallet: session.address,
+    contentHash: hash,
     originalName: req.file.originalname,
-    size: req.file.size,
+    sizeBytes: req.file.size,
     mimeType: 'application/pdf',
-    hash,
-    url,
+    uploadedAt: new Date().toISOString(),
+  };
+  void createDocumentRecord(document).then(() => {
+    res.json({
+      filename: req.file!.filename,
+      documentId,
+      originalName: req.file!.originalname,
+      size: req.file!.size,
+      mimeType: 'application/pdf',
+      hash,
+      url: `/api/documents/${documentId}`,
+    });
+  }).catch(() => {
+    fs.unlinkSync(filePath);
+    res.status(503).json({ error: 'document registry unavailable' });
   });
 });
 
-app.get('/api/files/:filename', (req: Request, res: Response) => {
-  const filename = path.basename(req.params.filename);
-  if (!/^\d{13,}-[a-f0-9]{24}\.pdf$/.test(filename)) {
-    return res.status(404).json({ error: 'not found' });
+app.get('/api/documents/:documentId', requireSession, async (req: Request, res: Response) => {
+  let document: DocumentRecord | null;
+  try {
+    document = await getDocumentRecord(req.params.documentId);
+  } catch {
+    return res.status(503).json({ error: 'document registry unavailable' });
   }
-  const filePath = path.join(UPLOADS_DIR, filename);
+  if (!document) return res.status(404).json({ error: 'not found' });
+
+  const session = (req as Request & { session: Session }).session;
+  let admin = false;
+  try {
+    admin = await isAdminAddress(session.address);
+  } catch {
+    return res.status(503).json({ error: 'authorization unavailable' });
+  }
+  let currentOwner: string | null = null;
+  if (document.propertyId) {
+    currentOwner = await getVerifiedCurrentOwner(document.propertyId);
+  }
+  const sessionAddress = session.address.toLowerCase();
+  const currentOwnerAccess = !!document.propertyId &&
+    !!currentOwner &&
+    sessionAddress === currentOwner;
+  const uploaderAccess = sessionAddress === document.uploaderWallet.toLowerCase();
+  let assigned = false;
+  try {
+    assigned = await isDocumentLawyerAssigned(session.address, document);
+  } catch {
+    return res.status(503).json({ error: 'document authorization unavailable' });
+  }
+  const policy = documentOwnershipPolicy(
+    session.address,
+    document,
+    currentOwner,
+    admin,
+    assigned,
+  );
+  const allowed = policy.allowed;
+  if (!allowed) {
+    if (pool) {
+      await pool.query(
+        `INSERT INTO document_access_events
+         (document_id, wallet_address, action, allowed, reason)
+         VALUES ($1,$2,'download',$3,$4)`,
+        [document.id, session.address, false, assigned ? 'unauthorized_role' : 'not_assigned'],
+      ).catch(() => undefined);
+    }
+    return res.status(403).json({ error: 'not authorized' });
+  }
+  if (pool) {
+    await pool.query(
+      `INSERT INTO document_access_events
+       (document_id, wallet_address, action, allowed, reason)
+       VALUES ($1,$2,'download',$3,$4)`,
+      [
+        document.id,
+        session.address,
+        true,
+        policy.reason,
+      ],
+    ).catch(() => undefined);
+  }
+
+  const filePath = path.join(UPLOADS_DIR, path.basename(document.storageFilename));
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'not found' });
-  res.setHeader('Content-Disposition', 'attachment');
+  res.setHeader('Content-Disposition', `attachment; filename="${document.originalName.replace(/[^\w.-]/g, '_')}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
   res.sendFile(filePath);
+});
+
+app.get('/api/files/:filename', (_req, res) => {
+  res.status(410).json({ error: 'public document access disabled' });
+});
+
+const assignmentSchema = z.object({
+  lawyerWallet: z.string().min(1).max(42),
+  applicationId: z.string().max(255).optional(),
+  propertyId: z.string().max(255).optional(),
+});
+
+app.post('/api/documents/assignments', requireSession, requireAdmin, async (req: Request, res: Response) => {
+  const parsed = assignmentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'invalid assignment' });
+  if ((!parsed.data.applicationId && !parsed.data.propertyId) ||
+      (parsed.data.applicationId && parsed.data.propertyId)) {
+    return res.status(400).json({ error: 'exactly one application or property is required' });
+  }
+  let lawyerWallet: string;
+  try {
+    lawyerWallet = normalizeAddress(parsed.data.lawyerWallet);
+  } catch {
+    return res.status(400).json({ error: 'invalid lawyer wallet' });
+  }
+  if (!await isLawyerAddress(lawyerWallet)) {
+    return res.status(409).json({ error: 'wallet is not an authorized lawyer' });
+  }
+  if (parsed.data.applicationId) {
+    const apps = pool ? await readAppsDatabase().catch(() => null) : readApps();
+    if (!apps || !apps.some((app) => app.id === parsed.data.applicationId)) {
+      return res.status(404).json({ error: 'application not found' });
+    }
+  }
+  if (parsed.data.propertyId) {
+    if (pool) {
+      try {
+        const contract = await getTrustedContractRead();
+        if (!contract) return res.status(503).json({ error: 'contract authorization unavailable' });
+        const owner = await contract['currentOwner'](parsed.data.propertyId);
+        if (owner === '0x0000000000000000000000000000000000000000') {
+          return res.status(404).json({ error: 'property not found' });
+        }
+      } catch {
+        return res.status(503).json({ error: 'contract authorization unavailable' });
+      }
+    }
+  }
+  const session = (req as Request & { session: Session }).session;
+  if (pool) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `INSERT INTO document_access_assignments
+         (lawyer_wallet, application_id, property_id, granted_by)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT DO NOTHING
+         RETURNING lawyer_wallet`,
+        [
+          lawyerWallet,
+          parsed.data.applicationId ?? null,
+          parsed.data.propertyId ?? null,
+          session.address,
+        ],
+      );
+      await client.query('COMMIT');
+      if (result.rowCount === 0) {
+        return res.status(409).json({ error: 'assignment already exists' });
+      }
+    } catch {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
+      return res.status(503).json({ error: 'assignment storage unavailable' });
+    } finally {
+      if (client) client.release();
+    }
+  } else {
+    const assignments = readDocumentAssignments();
+    const duplicate = assignments.some((assignment) =>
+      !assignment.revokedAt &&
+      assignment.lawyerWallet.toLowerCase() === lawyerWallet.toLowerCase() &&
+      (
+        (!!parsed.data.applicationId && assignment.applicationId === parsed.data.applicationId) ||
+        (!!parsed.data.propertyId && assignment.propertyId === parsed.data.propertyId)
+      ),
+    );
+    if (duplicate) return res.status(409).json({ error: 'assignment already exists' });
+    assignments.push({
+      lawyerWallet,
+      applicationId: parsed.data.applicationId,
+      propertyId: parsed.data.propertyId,
+      grantedAt: new Date().toISOString(),
+      grantedBy: session.address,
+    });
+    fs.writeFileSync(
+      ACCESS_ASSIGNMENTS_FILE,
+      JSON.stringify(assignments, null, 2),
+      { mode: 0o600 },
+    );
+  }
+  res.status(201).json({ lawyerWallet, applicationId: parsed.data.applicationId, propertyId: parsed.data.propertyId });
+});
+
+app.post('/api/documents/assignments/revoke', requireSession, requireAdmin, async (req: Request, res: Response) => {
+  const parsed = assignmentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'invalid assignment' });
+  if ((!parsed.data.applicationId && !parsed.data.propertyId) ||
+      (parsed.data.applicationId && parsed.data.propertyId)) {
+    return res.status(400).json({ error: 'exactly one application or property is required' });
+  }
+  let lawyerWallet: string;
+  try {
+    lawyerWallet = normalizeAddress(parsed.data.lawyerWallet);
+  } catch {
+    return res.status(400).json({ error: 'invalid lawyer wallet' });
+  }
+  if (pool) {
+    const result = await pool.query(
+      `UPDATE document_access_assignments
+          SET revoked_at = now()
+        WHERE lower(lawyer_wallet) = lower($1)
+          AND (($2::varchar IS NOT NULL AND application_id = $2)
+            OR ($3::varchar IS NOT NULL AND property_id = $3))
+          AND revoked_at IS NULL`,
+      [lawyerWallet, parsed.data.applicationId ?? null, parsed.data.propertyId ?? null],
+    );
+    if ((result.rowCount ?? 0) === 0) {
+      return res.status(404).json({ error: 'active assignment not found' });
+    }
+  } else {
+    const assignments = readDocumentAssignments();
+    for (const assignment of assignments) {
+      if (assignment.lawyerWallet.toLowerCase() !== lawyerWallet.toLowerCase()) continue;
+      if (parsed.data.applicationId && assignment.applicationId !== parsed.data.applicationId) continue;
+      if (parsed.data.propertyId && assignment.propertyId !== parsed.data.propertyId) continue;
+      assignment.revokedAt = new Date().toISOString();
+    }
+    fs.writeFileSync(
+      ACCESS_ASSIGNMENTS_FILE,
+      JSON.stringify(assignments, null, 2),
+      { mode: 0o600 },
+    );
+  }
+  res.json({ revoked: true });
+});
+
+app.post('/api/admin/ownership/reconcile', requireSession, requireAdmin, async (req: Request, res: Response) => {
+  const propertyId = typeof req.body?.propertyId === 'string'
+    ? req.body.propertyId.trim().slice(0, 255)
+    : '';
+  if (!propertyId) return res.status(400).json({ error: 'propertyId required' });
+  try {
+    await reconcileOwnership([propertyId]);
+    res.json({ reconciled: true, propertyId });
+  } catch {
+    res.status(503).json({ error: 'ownership reconciliation unavailable' });
+  }
 });
 
 const applicationSchema = z.object({
@@ -310,8 +1204,13 @@ const applicationSchema = z.object({
   reason: z.string().trim().max(1000).default(''),
 });
 
-app.get('/api/lawyer-applications', requireSession, requireAdmin, (_req, res) => {
-  res.json(readApps());
+app.get('/api/lawyer-applications', requireSession, requireAdmin, async (_req, res) => {
+  try {
+    res.json(await readAppsDatabase());
+  } catch (error) {
+    console.error(error instanceof Error ? 'application storage unavailable' : 'unknown storage error');
+    res.status(503).json({ error: 'application storage unavailable' });
+  }
 });
 
 app.get('/api/lawyer-applications/by-wallet/:address', requireSession, async (req: Request, res: Response) => {
@@ -326,7 +1225,13 @@ app.get('/api/lawyer-applications/by-wallet/:address', requireSession, async (re
   if (!admin && session.address !== address) {
     return res.status(403).json({ error: 'wallet ownership required' });
   }
-  res.json(readApps().filter((app) => app.walletAddress.toLowerCase() === address));
+  try {
+    const apps = await readAppsDatabase();
+    res.json(apps.filter((app) => app.walletAddress.toLowerCase() === address));
+  } catch (error) {
+    console.error(error instanceof Error ? 'application storage unavailable' : 'unknown storage error');
+    res.status(503).json({ error: 'application storage unavailable' });
+  }
 });
 
 app.post('/api/lawyer-applications', requireSession, async (req: Request, res: Response) => {
@@ -344,42 +1249,58 @@ app.post('/api/lawyer-applications', requireSession, async (req: Request, res: R
     return res.status(403).json({ error: 'wallet does not match authenticated address' });
   }
 
-  const apps = readApps();
-  const existing = apps.find(
-    (app) => app.walletAddress.toLowerCase() === walletAddress && app.status !== 'rejected',
-  );
-  if (existing) {
-    return res.status(409).json({ error: 'an application already exists for this wallet', application: existing });
-  }
+  try {
+    const result = await mutateApplications((apps) => {
+      const existing = apps.find(
+        (application) =>
+          application.walletAddress.toLowerCase() === walletAddress &&
+          application.status !== 'rejected',
+      );
+      if (existing) {
+        return {
+          value: { error: 'an application already exists for this wallet', application: existing },
+          status: 409,
+        };
+      }
 
-  const application: LawyerApp = {
-    id: crypto.randomUUID(),
-    ...parsed.data,
-    walletAddress,
-    status: 'pending',
-    submittedAt: new Date().toISOString(),
-  };
-  apps.push(application);
-  await writeApps(apps);
-  res.status(201).json(application);
+      const application: LawyerApp = {
+        id: crypto.randomUUID(),
+        ...parsed.data,
+        walletAddress,
+        status: 'pending',
+        submittedAt: new Date().toISOString(),
+      };
+      apps.push(application);
+      return { value: application, status: 201 };
+    });
+    res.status(result.status).json(result.value);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'application write failed');
+    res.status(500).json({ error: 'could not persist application' });
+  }
 });
 
 app.post('/api/lawyer-applications/:id/mark-approved', requireSession, requireAdmin, async (req, res) => {
-  const apps = readApps();
-  const application = apps.find((app) => app.id === req.params.id);
-  if (!application) return res.status(404).json({ error: 'not found' });
   try {
-    if (!await isLawyerAddress(normalizeAddress(application.walletAddress))) {
-      return res.status(409).json({ error: 'on-chain lawyer role is not granted' });
-    }
-  } catch {
-    return res.status(503).json({ error: 'cannot verify on-chain lawyer role' });
+    const result = await mutateApplications(async (apps) => {
+      const application = apps.find((app) => app.id === req.params.id);
+      if (!application) return { value: { error: 'not found' }, status: 404 };
+      if (application.status !== 'pending') {
+        return { value: { error: 'application is no longer pending' }, status: 409 };
+      }
+      if (!await isLawyerAddress(normalizeAddress(application.walletAddress))) {
+        return { value: { error: 'on-chain lawyer role is not granted' }, status: 409 };
+      }
+      application.status = 'approved';
+      application.resolvedAt = new Date().toISOString();
+      delete application.rejectReason;
+      return { value: application, status: 200 };
+    });
+    res.status(result.status).json(result.value);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'application approval failed');
+    res.status(503).json({ error: 'could not verify or persist application approval' });
   }
-  application.status = 'approved';
-  application.resolvedAt = new Date().toISOString();
-  delete application.rejectReason;
-  await writeApps(apps);
-  res.json(application);
 });
 
 const rejectSchema = z.object({
@@ -389,14 +1310,23 @@ const rejectSchema = z.object({
 app.post('/api/lawyer-applications/:id/mark-rejected', requireSession, requireAdmin, async (req, res) => {
   const parsed = rejectSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'valid rejection reason required' });
-  const apps = readApps();
-  const application = apps.find((app) => app.id === req.params.id);
-  if (!application) return res.status(404).json({ error: 'not found' });
-  application.status = 'rejected';
-  application.rejectReason = parsed.data.reason;
-  application.resolvedAt = new Date().toISOString();
-  await writeApps(apps);
-  res.json(application);
+  try {
+    const result = await mutateApplications((apps) => {
+      const application = apps.find((app) => app.id === req.params.id);
+      if (!application) return { value: { error: 'not found' }, status: 404 };
+      if (application.status !== 'pending') {
+        return { value: { error: 'application is no longer pending' }, status: 409 };
+      }
+      application.status = 'rejected';
+      application.rejectReason = parsed.data.reason;
+      application.resolvedAt = new Date().toISOString();
+      return { value: application, status: 200 };
+    });
+    res.status(result.status).json(result.value);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'application rejection failed');
+    res.status(500).json({ error: 'could not persist application rejection' });
+  }
 });
 
 app.use((_req, res) => {
@@ -408,10 +1338,26 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'internal server error' });
 });
 
-export { app };
+export { app, mutateApplications, readApps, reconcileOwnership, getVerifiedCurrentOwner };
 
 if (require.main === module) {
-  app.listen(PORT, '127.0.0.1', () => {
-    console.log(`property-proof-backend listening on http://127.0.0.1:${PORT}`);
+  void (async () => {
+    if (pool) {
+      const migration = fs.readFileSync(
+        path.join(process.cwd(), 'migrations', '001_round5_postgres.sql'),
+        'utf-8',
+      );
+      await pool.query(migration);
+    }
+    setInterval(() => {
+      void cleanupExpiredSessions();
+    }, 60 * 60 * 1000).unref();
+    app.listen(PORT, HOST, () => {
+      const protocol = NODE_ENV === 'production' ? 'https' : 'http';
+      console.log(`property-proof-backend listening on ${protocol}://${HOST}:${PORT}`);
+    });
+  })().catch((error) => {
+    console.error(error instanceof Error ? 'database startup failed' : 'startup failed');
+    process.exit(1);
   });
 }

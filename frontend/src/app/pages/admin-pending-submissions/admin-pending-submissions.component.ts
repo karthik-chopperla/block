@@ -1,5 +1,6 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { ContractService, PendingSubmissionView } from '../../services/contract.service';
+import { FileService } from '../../services/file.service';
 
 @Component({
   selector: 'app-admin-pending-submissions',
@@ -10,6 +11,7 @@ import { ContractService, PendingSubmissionView } from '../../services/contract.
 })
 export class AdminPendingSubmissionsComponent implements OnInit {
   private contract = inject(ContractService);
+  private fileService = inject(FileService);
 
   submissions = signal<PendingSubmissionView[]>([]);
   busy = signal(true);
@@ -61,6 +63,12 @@ export class AdminPendingSubmissionsComponent implements OnInit {
 
   formatDate(unix: number): string {
     return new Date(unix * 1000).toLocaleString();
+  }
+
+  async download(fileURL: string) {
+    await this.fileService.downloadUrl(fileURL).catch((e: any) => {
+      this.error.set(e?.message ?? 'Document download denied.');
+    });
   }
 
   short(addr: string): string {

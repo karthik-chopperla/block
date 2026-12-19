@@ -44,7 +44,7 @@
             <td>{{ r.note }}</td>
             <td>
               @if (r.fileURL) {
-                <a [href]="r.fileURL" target="_blank" rel="noopener">Download</a>
+                <button type="button" class="link-button" (click)="download(r.fileURL)">Download</button>
               } @else {
                 <span class="muted">—</span>
               }

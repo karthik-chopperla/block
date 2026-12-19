@@ -33,7 +33,7 @@
             <div class="row"><span>Note</span><span>{{ s.note }}</span></div>
           }
           @if (s.fileURL) {
-            <div class="row"><span>File</span><a [href]="s.fileURL" target="_blank" rel="noopener">Download</a></div>
+            <div class="row"><span>File</span><button type="button" class="link-button" (click)="download(s.fileURL)">Download</button></div>
           }
           @if (s.rejectReason) {
             <div class="row"><span>Reject reason</span><span>{{ s.rejectReason }}</span></div>

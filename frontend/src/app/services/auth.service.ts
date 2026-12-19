@@ -1,11 +1,12 @@
 import { Injectable, computed, signal } from '@angular/core';
-import { BrowserProvider, Contract, ethers } from 'ethers';
+import { BrowserProvider, Contract, ethers, isAddress, keccak256 } from 'ethers';
 import contractMeta from '../../assets/PropertyProof.json';
+import { environment } from '../../environments/environment';
 
-const RPC_URL = 'http://127.0.0.1:8545';
-const EXPECTED_CHAIN_ID = 31337n;
+const RPC_URL = environment.rpcUrl;
+const EXPECTED_CHAIN_ID = environment.chainId;
 const STORAGE_KEY = 'propertyproof.accounts';
-const BACKEND_URL = 'http://localhost:4500';
+const BACKEND_URL = environment.backendUrl;
 
 export type Role = 'admin' | 'lawyer' | 'lawyer-pending' | 'citizen';
 
@@ -27,6 +28,29 @@ export function validateContractNetwork(
   }
   if (!contractCode || contractCode === '0x') {
     throw new Error(`PropertyProof contract was not found at ${contractAddress}.`);
+  }
+}
+
+export function validateContractIdentity(
+  chainId: bigint,
+  contractCode: string,
+  actualAddress: string,
+  expectedAddress: string,
+  expectedRuntimeBytecodeHash: string,
+): void {
+  validateContractNetwork(chainId, contractCode, actualAddress);
+  if (!isAddress(actualAddress) || !isAddress(expectedAddress)) {
+    throw new Error('The configured contract address is invalid.');
+  }
+  if (actualAddress.toLowerCase() !== expectedAddress.toLowerCase()) {
+    throw new Error(`Unexpected contract address ${actualAddress}.`);
+  }
+  if (!expectedRuntimeBytecodeHash) {
+    throw new Error('Trusted contract runtime identity is missing.');
+  }
+  const actualHash = keccak256(contractCode);
+  if (actualHash.toLowerCase() !== expectedRuntimeBytecodeHash.toLowerCase()) {
+    throw new Error('Deployed contract runtime bytecode does not match the trusted identity.');
   }
 }
 
@@ -73,10 +97,24 @@ export class AuthService {
   }
 
   async ensureNetwork(): Promise<void> {
+    if (environment.production) {
+      if (!RPC_URL.startsWith('https://') || RPC_URL.includes('example.invalid')) {
+        throw new Error('Production RPC configuration is missing or insecure.');
+      }
+      if (!BACKEND_URL.startsWith('https://') || BACKEND_URL.includes('example.invalid')) {
+        throw new Error('Production API configuration is missing or insecure.');
+      }
+    }
     const network = await this.provider.getNetwork();
     const address = (contractMeta as any).address as string;
     const code = await this.provider.getCode(address);
-    validateContractNetwork(network.chainId, code, address);
+    validateContractIdentity(
+      network.chainId,
+      code,
+      address,
+      (contractMeta as any).expectedAddress as string,
+      (contractMeta as any).runtimeBytecodeHash as string,
+    );
   }
 
   async connectExternalWallet(): Promise<void> {
@@ -168,6 +206,15 @@ export class AuthService {
   }
 
   logout(): void {
+    const backendToken = this._backendToken;
+    this._backendToken = null;
+    if (backendToken) {
+      void fetch(`${BACKEND_URL}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${backendToken}` },
+      }).catch(() => undefined);
+    }
+
     this._signer.set(null);
     this._address.set(null);
     this._email.set(null);
