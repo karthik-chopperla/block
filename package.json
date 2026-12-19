@@ -2,11 +2,13 @@
   "name": "property-proof",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "backend/dist/server.js",
   "directories": {
     "test": "test"
   },
   "scripts": {
+    "build": "npm --prefix backend ci --include=dev && npm --prefix backend run build",
+    "start": "node backend/dist/server.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
