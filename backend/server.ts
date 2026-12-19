@@ -10,7 +10,32 @@ import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMess
 import { z } from 'zod';
 import { Pool } from 'pg';
 
-const PORT = Number(process.env.PORT ?? 4500);
+// Composer service binding: on Prisma Compute (and under `prisma dev`) the
+// service declaration provides the port and the database URL. Locally, where
+// no service is wired, the previous behavior (PORT/HOST/DATABASE_URL from the
+// environment, file-backed storage when no database is configured) is kept.
+let composerService: any = null;
+try {
+  composerService = require('./service.mjs').default;
+} catch {
+  composerService = null;
+}
+
+function composerBinding(): { dbUrl?: string; port?: number } {
+  if (!composerService) return {};
+  try {
+    const loaded = composerService.load();
+    return {
+      dbUrl: typeof loaded?.db?.url === 'string' ? loaded.db.url : undefined,
+      port: typeof loaded?.port === 'number' ? loaded.port : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+const composer = composerBinding();
+const PORT = composer.port ?? Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
 const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8545';
 const ROOT = __dirname;
@@ -30,10 +55,10 @@ const DATA_DIR = path.join(ROOT, 'data');
 const APPS_FILE = path.join(DATA_DIR, 'lawyer-apps.json');
 const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
 const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
-const DATABASE_URL = process.env.DATABASE_URL;
+const DATABASE_URL = composer.dbUrl ?? process.env.DATABASE_URL;
 const NODE_ENV = process.env.NODE_ENV ?? 'development';
 const HOST = process.env.HOST
-  ?? (NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+  ?? (composer.port != null || NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 const pool = DATABASE_URL
   ? new Pool({
       connectionString: DATABASE_URL,
@@ -1340,11 +1365,11 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 export { app, mutateApplications, readApps, reconcileOwnership, getVerifiedCurrentOwner };
 
-if (require.main === module) {
+if (require.main === module || composer.port != null || process.env.PORT != null) {
   void (async () => {
     if (pool) {
       const migration = fs.readFileSync(
-        path.join(process.cwd(), 'migrations', '001_round5_postgres.sql'),
+        path.join(ROOT, 'migrations', '001_round5_postgres.sql'),
         'utf-8',
       );
       await pool.query(migration);

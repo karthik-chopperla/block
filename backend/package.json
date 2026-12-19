@@ -4,6 +4,7 @@
   "private": true,
   "description": "File storage + lawyer-application registry for PropertyProof",
   "scripts": {
+    "build": "tsc && cp service.mjs dist/ && mkdir -p dist/migrations && cp migrations/*.sql dist/migrations/",
     "start": "ts-node server.ts",
     "dev": "ts-node --watch server.ts",
     "test": "node --test -r ts-node/register test/*.test.ts",
@@ -17,7 +18,7 @@
     "express-rate-limit": "^8.7.6",
     "helmet": "^8.3.1",
     "multer": "^2.5.0",
-    "pg": "^8.16.3",
+    "pg": "^8.23.0",
     "zod": "^4.6.7"
   },
   "overrides": {
