@@ -12,3 +12,5 @@ backend/node_modules
 backend/dist
 backend/uploads
 backend/data/lawyer-apps.json
+.prisma-composer/
+.alchemy/
