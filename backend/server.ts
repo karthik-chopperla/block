@@ -10,31 +10,19 @@ import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMess
 import { z } from 'zod';
 import { Pool } from 'pg';
 
-// Composer service binding: on Prisma Compute (and under `prisma dev`) the
-// service declaration provides the port and the database URL. Locally, where
-// no service is wired, the previous behavior (PORT/HOST/DATABASE_URL from the
-// environment, file-backed storage when no database is configured) is kept.
-let composerService: any = null;
-try {
-  composerService = require('./service.mjs').default;
-} catch {
-  composerService = null;
+interface ComposerRuntimeService {
+  load(): { db: { url: string } };
+  port(): number;
 }
 
-function composerBinding(): { dbUrl?: string; port?: number } {
-  if (!composerService) return {};
-  try {
-    const loaded = composerService.load();
-    return {
-      dbUrl: typeof loaded?.db?.url === 'string' ? loaded.db.url : undefined,
-      port: typeof loaded?.port === 'number' ? loaded.port : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
-const composer = composerBinding();
+// Composer bootstraps COMPOSER_DB_URL before loading the service entrypoint.
+// Outside Composer, retain the environment-based and file-backed local modes.
+const composerService: ComposerRuntimeService | null = process.env.COMPOSER_DB_URL
+  ? require('./service.mjs').default as ComposerRuntimeService
+  : null;
+const composer = composerService
+  ? { dbUrl: composerService.load().db.url, port: composerService.port() }
+  : {};
 const PORT = composer.port ?? Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
 const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8545';
@@ -56,22 +44,23 @@ const APPS_FILE = path.join(DATA_DIR, 'lawyer-apps.json');
 const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
 const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
 const DATABASE_URL = composer.dbUrl ?? process.env.DATABASE_URL;
+const DATABASE_SSL = composer.dbUrl !== undefined || process.env.DATABASE_SSL === 'true';
+const DATABASE_SSL_REJECT_UNAUTHORIZED = composer.dbUrl !== undefined
+  || process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false';
 const NODE_ENV = process.env.NODE_ENV ?? 'development';
 const HOST = process.env.HOST
   ?? (composer.port != null || NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 const pool = DATABASE_URL
   ? new Pool({
       connectionString: DATABASE_URL,
-      ssl: process.env.DATABASE_SSL === 'true'
-        ? { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
-        : false,
+      ssl: DATABASE_SSL ? { rejectUnauthorized: DATABASE_SSL_REJECT_UNAUTHORIZED } : false,
     })
   : null;
 
 if (NODE_ENV === 'production') {
   if (!DATABASE_URL) throw new Error('DATABASE_URL is required in production');
-  if (process.env.DATABASE_SSL !== 'true') throw new Error('DATABASE_SSL=true is required in production');
-  if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'true') {
+  if (!DATABASE_SSL) throw new Error('DATABASE_SSL=true is required in production');
+  if (!DATABASE_SSL_REJECT_UNAUTHORIZED) {
     throw new Error('DATABASE_SSL_REJECT_UNAUTHORIZED=true is required in production');
   }
   if (!process.env.TRUSTED_CONTRACT_ADDRESS || !process.env.TRUSTED_RUNTIME_BYTECODE_HASH) {
