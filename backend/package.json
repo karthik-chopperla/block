@@ -4,7 +4,7 @@
   "private": true,
   "description": "File storage + lawyer-application registry for PropertyProof",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs = require('node:fs'); fs.copyFileSync('service.mjs', 'dist/service.mjs'); fs.mkdirSync('dist/migrations', { recursive: true }); fs.copyFileSync('migrations/001_round5_postgres.sql', 'dist/migrations/001_round5_postgres.sql')\"",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "ts-node --watch server.ts",
@@ -19,7 +19,7 @@
     "express-rate-limit": "^8.7.6",
     "helmet": "^8.3.1",
     "multer": "^2.5.0",
-    "pg": "^8.16.3",
+    "pg": "^8.23.0",
     "zod": "^4.6.7"
   },
   "overrides": {
