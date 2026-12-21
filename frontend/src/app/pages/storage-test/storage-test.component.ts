@@ -15,6 +15,7 @@ export class StorageTestComponent {
   status = signal('');
   documentId = signal('');
   contentHash = signal('');
+  downloading = signal(false);
 
   onFileSelected(event: Event): void {
     const input = event.target as HTMLInputElement;
@@ -55,6 +56,20 @@ export class StorageTestComponent {
       this.status.set(error instanceof Error ? error.message : 'Upload failed.');
     } finally {
       this.busy.set(false);
+    }
+  }
+
+  async download(): Promise<void> {
+    const documentId = this.documentId();
+    if (!documentId) return;
+    this.downloading.set(true);
+    try {
+      await this.fileService.download(documentId);
+      this.status.set('Download succeeded.');
+    } catch (error: unknown) {
+      this.status.set(error instanceof Error ? error.message : 'Download failed.');
+    } finally {
+      this.downloading.set(false);
     }
   }
 }

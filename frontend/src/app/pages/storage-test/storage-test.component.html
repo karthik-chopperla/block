@@ -24,5 +24,8 @@
       <dt>Content hash</dt>
       <dd>{{ contentHash() }}</dd>
     </dl>
+    <button type="button" [disabled]="downloading()" (click)="download()">
+      {{ downloading() ? 'Downloading...' : 'Download PDF' }}
+    </button>
   }
 </main>
