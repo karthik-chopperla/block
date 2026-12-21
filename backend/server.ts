@@ -3,7 +3,6 @@ import cors from 'cors';
 import multer from 'multer';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
-import { createDbDiagnosticHandler } from './db-diagnostic';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -893,15 +892,6 @@ const authLimiter = rateLimit({
   skip: () => process.env.NODE_ENV === 'test',
 });
 app.use('/api', apiLimiter);
-
-// TEMPORARY: remove this diagnostic route after database verification.
-app.post(
-  '/api/internal/db-check',
-  createDbDiagnosticHandler(async () => {
-    if (!pool) throw new Error('database unavailable');
-    await pool.query('SELECT 1');
-  }),
-);
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'property-proof-backend' });
