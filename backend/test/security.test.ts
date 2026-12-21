@@ -3,18 +3,45 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import supertest from 'supertest';
 import { Wallet } from 'ethers';
+import { PrivateDocumentObjectStore } from '../document-object-store';
 
 let app: any;
 let request: any;
 let mutateApplications: any;
 let readApps: any;
+const storedObjects = new Map<string, Buffer>();
+const storedDocuments = new Map<string, any>();
+let objectGetCount = 0;
 
 before(async () => {
   process.env.NODE_ENV = 'test';
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
-  ({ app, mutateApplications, readApps } = await import('../server'));
+  const server = await import('../server');
+  ({ app, mutateApplications, readApps } = server);
+  const objectStore: PrivateDocumentObjectStore = {
+    async put(key, body) {
+      storedObjects.set(key, Buffer.from(body));
+    },
+    async get(key) {
+      objectGetCount += 1;
+      const body = storedObjects.get(key);
+      return body ? Readable.from([body]) : null;
+    },
+    async delete(key) {
+      storedObjects.delete(key);
+    },
+  };
+  server.configureDocumentStorageForTests(objectStore, {
+    async insert(document) {
+      storedDocuments.set(document.id, document);
+    },
+    async find(documentId) {
+      return storedDocuments.get(documentId) ?? null;
+    },
+  });
   request = supertest(app);
 });
 
@@ -104,6 +131,10 @@ test('PDF uploads are accepted and downloaded only through protected document ro
       contentType: 'application/pdf',
     });
   assert.equal(uploaded.status, 200);
+  assert.equal(uploaded.body.hash, `0x${crypto.createHash('sha256').update('%PDF-1.7\ntest').digest('hex')}`);
+  const storedDocument = storedDocuments.get(uploaded.body.documentId);
+  assert.match(storedDocument.storageFilename, /^documents\/[a-f0-9-]+\.pdf$/);
+  assert.deepEqual(storedObjects.get(storedDocument.storageFilename), Buffer.from('%PDF-1.7\ntest'));
 
   const anonymous = await request.get(
     `/api/documents/${uploaded.body.documentId}`,
@@ -116,6 +147,21 @@ test('PDF uploads are accepted and downloaded only through protected document ro
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers['content-disposition'], /attachment/);
   assert.equal(downloaded.headers['x-content-type-options'], 'nosniff');
+
+  const getCountAfterOwnerDownload = objectGetCount;
+  const otherWallet = Wallet.createRandom();
+  const otherChallenge = await request
+    .post('/api/auth/challenge')
+    .send({ address: otherWallet.address });
+  const otherSignature = await otherWallet.signMessage(otherChallenge.body.message);
+  const otherSession = await request
+    .post('/api/auth/verify')
+    .send({ address: otherWallet.address, signature: otherSignature });
+  const unauthorized = await request
+    .get(`/api/documents/${uploaded.body.documentId}`)
+    .set('Authorization', `Bearer ${otherSession.body.token}`);
+  assert.equal(unauthorized.status, 403);
+  assert.equal(objectGetCount, getCountAfterOwnerDownload);
 });
 
 test('logout revokes the token and repeated logout is safe', async () => {

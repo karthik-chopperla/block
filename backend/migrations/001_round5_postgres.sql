@@ -103,6 +103,13 @@ CREATE TABLE IF NOT EXISTS property_ownership (
   UNIQUE (transaction_hash, log_index)
 );
 
+CREATE TABLE IF NOT EXISTS ownership_reconciled_state (
+  property_id VARCHAR(255) PRIMARY KEY,
+  owner_wallet CHAR(42) NOT NULL,
+  block_number BIGINT NOT NULL,
+  reconciled_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS ownership_block_hashes (
   block_number BIGINT PRIMARY KEY,
   block_hash CHAR(66) NOT NULL,

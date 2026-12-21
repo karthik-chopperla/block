@@ -9,7 +9,22 @@ import crypto from 'crypto';
 import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
 import { z } from 'zod';
 import { Pool } from 'pg';
+import { Readable } from 'stream';
 import { initializeLocalStorage, isProductionRuntime } from './local-storage';
+import {
+  ComposerS3Binding,
+  createS3DocumentObjectStore,
+  documentObjectKey,
+  ObjectCleanupFailure,
+  PrivateDocumentObjectStore,
+  uploadAndPersistDocument,
+} from './document-object-store';
+import {
+  OwnershipSyncState,
+  readPostgresOwnershipSyncState,
+  reconcileOwnershipInPostgres,
+  writePostgresOwnershipSyncState,
+} from './ownership-sync-storage';
 
 const PORT = Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
@@ -111,6 +126,40 @@ interface DocumentRecord {
   sizeBytes: number;
   mimeType: string;
   uploadedAt: string;
+}
+
+interface DocumentMetadataRepository {
+  insert(document: DocumentRecord): Promise<void>;
+  find(documentId: string): Promise<DocumentRecord | null>;
+}
+
+interface ComposerBackendService {
+  load(): { store: ComposerS3Binding };
+}
+
+let documentMetadataRepositoryForTests: DocumentMetadataRepository | null = null;
+let documentObjectStore: PrivateDocumentObjectStore | null = NODE_ENV === 'test'
+  ? null
+  : createS3DocumentObjectStore(
+    (require('./service.mjs') as { default: ComposerBackendService }).default.load().store,
+  );
+if (NODE_ENV !== 'test' && !pool) {
+  throw new Error('DATABASE_URL is required for Composer document metadata');
+}
+
+export function configureDocumentStorageForTests(
+  store: PrivateDocumentObjectStore,
+  repository: DocumentMetadataRepository,
+): () => void {
+  if (NODE_ENV !== 'test') throw new Error('test storage configuration is only available in tests');
+  const previousStore = documentObjectStore;
+  const previousRepository = documentMetadataRepositoryForTests;
+  documentObjectStore = store;
+  documentMetadataRepositoryForTests = repository;
+  return () => {
+    documentObjectStore = previousStore;
+    documentMetadataRepositoryForTests = previousRepository;
+  };
 }
 
 interface Session {
@@ -233,6 +282,10 @@ function writeDocuments(docs: DocumentRecord[]): void {
 }
 
 async function createDocumentRecord(document: DocumentRecord): Promise<void> {
+  if (documentMetadataRepositoryForTests) {
+    await documentMetadataRepositoryForTests.insert(document);
+    return;
+  }
   if (pool) {
     await pool.query(
       `INSERT INTO documents
@@ -261,6 +314,9 @@ async function createDocumentRecord(document: DocumentRecord): Promise<void> {
 }
 
 async function getDocumentRecord(documentId: string): Promise<DocumentRecord | null> {
+  if (documentMetadataRepositoryForTests) {
+    return documentMetadataRepositoryForTests.find(documentId);
+  }
   if (pool) {
     const result = await pool.query(
       `SELECT id, storage_filename, application_id, property_id, owner_wallet,
@@ -476,27 +532,14 @@ async function mutateApplications(
   return operation;
 }
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const random = crypto.randomBytes(12).toString('hex');
-    cb(null, `${Date.now()}-${random}.pdf`);
-  },
-});
-
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: 1 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype === 'application/pdf') cb(null, true);
     else cb(null, false);
   },
 });
-
-function sha256OfFile(filePath: string): string {
-  const buf = fs.readFileSync(filePath);
-  return '0x' + crypto.createHash('sha256').update(buf).digest('hex');
-}
 
 function normalizeAddress(address: string): string {
   if (!isAddress(address)) throw new Error('invalid wallet address');
@@ -586,15 +629,7 @@ async function getVerifiedCurrentOwner(propertyId: string): Promise<string | nul
   }
 }
 
-interface OwnershipSyncState {
-  lastProcessedBlock: number;
-  reconciledAt: string | null;
-  canonicalBlockHash: string | null;
-  canonicalBlockHashes: Record<string, string>;
-  ownership: Record<string, { owner: string; blockNumber: number; transactionHash: string; logIndex: number }>;
-}
-
-function readOwnershipSyncState(): OwnershipSyncState {
+function readLocalOwnershipSyncState(): OwnershipSyncState {
   try {
     const raw = fs.readFileSync(OWNERSHIP_FILE, 'utf-8');
     const value = JSON.parse(raw);
@@ -611,24 +646,52 @@ function readOwnershipSyncState(): OwnershipSyncState {
   }
 }
 
+async function readOwnershipSyncState(): Promise<OwnershipSyncState> {
+  if (pool) return readPostgresOwnershipSyncState(pool);
+  if (IS_PRODUCTION) {
+    throw new Error('PostgreSQL ownership synchronization is required in production');
+  }
+  return readLocalOwnershipSyncState();
+}
+
+async function writeOwnershipSyncState(state: OwnershipSyncState): Promise<void> {
+  if (pool) {
+    await writePostgresOwnershipSyncState(pool, state);
+    return;
+  }
+  if (IS_PRODUCTION) {
+    throw new Error('PostgreSQL ownership synchronization is required in production');
+  }
+  fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
 async function reconcileOwnership(propertyIds: string[]): Promise<void> {
   const contract = await getTrustedContractRead();
   if (!contract) throw new Error('trusted contract unavailable');
-  const state = readOwnershipSyncState();
-  for (const propertyId of propertyIds) {
+  const readCurrentOwner = async (propertyId: string): Promise<string | null> => {
     const owner = await contract['currentOwner'](propertyId);
     if (!isAddress(owner) || owner === '0x0000000000000000000000000000000000000000') {
-      continue;
+      return null;
     }
+    return getAddress(owner).toLowerCase();
+  };
+  if (pool) {
+    await reconcileOwnershipInPostgres(pool, propertyIds, readCurrentOwner);
+    return;
+  }
+
+  const state = await readOwnershipSyncState();
+  for (const propertyId of propertyIds) {
+    const owner = await readCurrentOwner(propertyId);
+    if (!owner) continue;
     state.ownership[propertyId] = {
-      owner: getAddress(owner).toLowerCase(),
+      owner,
       blockNumber: state.lastProcessedBlock,
-      transactionHash: '0x0',
-      logIndex: 0,
+      source: 'reconciliation',
     };
   }
   state.reconciledAt = new Date().toISOString();
-  fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  await writeOwnershipSyncState(state);
 }
 
 export interface OwnershipSyncResult {
@@ -646,7 +709,7 @@ export async function synchronizeOwnershipEvents(
   if (!contract) throw new Error('trusted contract unavailable');
   const provider = contract.runner?.provider as JsonRpcProvider | undefined;
   if (!provider) throw new Error('RPC provider unavailable');
-  const state = readOwnershipSyncState();
+  const state = await readOwnershipSyncState();
   const latest = await provider.getBlockNumber();
   const finalizedBlock = Math.max(0, latest - Math.max(1, confirmationDepth));
   const startBlock = state.lastProcessedBlock + 1;
@@ -674,7 +737,7 @@ export async function synchronizeOwnershipEvents(
       reorganizationDetected = true;
       state.lastProcessedBlock = Math.max(0, blockNumber - 1);
       state.canonicalBlockHash = null;
-      fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+      await writeOwnershipSyncState(state);
       break;
     }
   }
@@ -707,6 +770,7 @@ export async function synchronizeOwnershipEvents(
       state.ownership[propertyId] = {
         owner,
         blockNumber: log.blockNumber,
+        source: 'event',
         transactionHash: log.transactionHash,
         logIndex: log.index,
       };
@@ -734,7 +798,7 @@ export async function synchronizeOwnershipEvents(
     state.lastProcessedBlock = endBlock;
     state.canonicalBlockHash = canonicalEndBlock?.hash ?? null;
     state.reconciledAt = new Date().toISOString();
-    fs.writeFileSync(OWNERSHIP_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await writeOwnershipSyncState(state);
   }
 
   return { startBlock, finalizedBlock, processedEvents, reorganizationDetected };
@@ -918,16 +982,14 @@ app.post('/api/files/upload', requireSession, (req: Request, res: Response, next
     }
     next();
   });
-}, (req: Request, res: Response) => {
+}, async (req: Request, res: Response) => {
   if (!req.file) return res.status(400).json({ error: 'file required' });
-  const filePath = path.join(UPLOADS_DIR, req.file.filename);
-  const buffer = fs.readFileSync(filePath);
+  const buffer = req.file.buffer;
   if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
-    fs.unlinkSync(filePath);
     return res.status(400).json({ error: 'file is not a PDF' });
   }
 
-  const hash = sha256OfFile(filePath);
+  const hash = '0x' + crypto.createHash('sha256').update(buffer).digest('hex');
   const session = (req as Request & { session: Session }).session;
   const documentId = crypto.randomUUID();
   const applicationId = typeof req.body?.applicationId === 'string'
@@ -938,7 +1000,7 @@ app.post('/api/files/upload', requireSession, (req: Request, res: Response, next
     : null;
   const document: DocumentRecord = {
     id: documentId,
-    storageFilename: req.file.filename,
+    storageFilename: documentObjectKey(documentId),
     applicationId,
     propertyId,
     ownerWallet: session.address,
@@ -949,19 +1011,32 @@ app.post('/api/files/upload', requireSession, (req: Request, res: Response, next
     mimeType: 'application/pdf',
     uploadedAt: new Date().toISOString(),
   };
-  void createDocumentRecord(document).then(() => {
-    res.json({
-      filename: req.file!.filename,
-      documentId,
-      originalName: req.file!.originalname,
-      size: req.file!.size,
-      mimeType: 'application/pdf',
-      hash,
-      url: `/api/documents/${documentId}`,
-    });
-  }).catch(() => {
-    fs.unlinkSync(filePath);
-    res.status(503).json({ error: 'document registry unavailable' });
+  if (!documentObjectStore) {
+    return res.status(503).json({ error: 'document storage unavailable' });
+  }
+  try {
+    await uploadAndPersistDocument(
+      documentObjectStore,
+      document.storageFilename,
+      buffer,
+      () => createDocumentRecord(document),
+    );
+  } catch (error) {
+    console.error(
+      error instanceof ObjectCleanupFailure
+        ? 'document metadata persistence and object cleanup failed'
+        : 'document upload or metadata persistence failed',
+    );
+    return res.status(503).json({ error: 'document storage unavailable' });
+  }
+  return res.json({
+    filename: documentId,
+    documentId,
+    originalName: req.file.originalname,
+    size: req.file.size,
+    mimeType: 'application/pdf',
+    hash,
+    url: `/api/documents/${documentId}`,
   });
 });
 
@@ -1029,12 +1104,27 @@ app.get('/api/documents/:documentId', requireSession, async (req: Request, res: 
     ).catch(() => undefined);
   }
 
-  const filePath = path.join(UPLOADS_DIR, path.basename(document.storageFilename));
-  if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'not found' });
+  if (!documentObjectStore) {
+    return res.status(503).json({ error: 'document storage unavailable' });
+  }
+  let documentStream: Readable | null;
+  try {
+    documentStream = await documentObjectStore.get(document.storageFilename);
+  } catch {
+    console.error('document object retrieval failed');
+    return res.status(503).json({ error: 'document storage unavailable' });
+  }
+  if (!documentStream) return res.status(404).json({ error: 'not found' });
   res.setHeader('Content-Disposition', `attachment; filename="${document.originalName.replace(/[^\w.-]/g, '_')}"`);
+  res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-  res.sendFile(filePath);
+  documentStream.on('error', () => {
+    console.error('document object stream failed');
+    if (res.headersSent) res.destroy();
+    else res.status(503).json({ error: 'document storage unavailable' });
+  });
+  documentStream.pipe(res);
 });
 
 app.get('/api/files/:filename', (_req, res) => {
@@ -1344,7 +1434,7 @@ if (require.main === module) {
   void (async () => {
     if (pool) {
       const migration = fs.readFileSync(
-        path.join(process.cwd(), 'migrations', '001_round5_postgres.sql'),
+        path.join(__dirname, 'migrations', '001_round5_postgres.sql'),
         'utf-8',
       );
       await pool.query(migration);
