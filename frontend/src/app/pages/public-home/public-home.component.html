@@ -36,5 +36,12 @@
       <strong>Apply as a lawyer</strong>
       <small>KYC'd lawyers can submit registrations on behalf of clients.</small>
     </a>
+    @if (auth.isLoggedIn()) {
+      <a routerLink="/storage-test" class="card">
+        <span class="icon">🧪</span>
+        <strong>Object Store Test</strong>
+        <small>Upload a harmless PDF for Object Store verification.</small>
+      </a>
+    }
   </div>
 </section>
