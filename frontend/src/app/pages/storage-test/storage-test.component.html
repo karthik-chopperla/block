@@ -1,0 +1,28 @@
+<main class="storage-test">
+  <h1>Object Store test</h1>
+  <p>Select one harmless PDF for an authenticated upload test.</p>
+
+  <label for="storage-test-file">PDF file</label>
+  <input
+    id="storage-test-file"
+    type="file"
+    accept="application/pdf,.pdf"
+    [disabled]="busy()"
+    (change)="onFileSelected($event)"
+  />
+
+  <button type="button" [disabled]="busy() || !selectedFile()" (click)="upload()">
+    {{ busy() ? 'Uploading...' : 'Upload PDF' }}
+  </button>
+
+  <p class="status" role="status">{{ status() }}</p>
+
+  @if (documentId()) {
+    <dl>
+      <dt>Document ID</dt>
+      <dd>{{ documentId() }}</dd>
+      <dt>Content hash</dt>
+      <dd>{{ contentHash() }}</dd>
+    </dl>
+  }
+</main>

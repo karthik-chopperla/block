@@ -60,6 +60,14 @@ export const routes: Routes = [
             (m) => m.PendingApprovalComponent,
           ),
       },
+      {
+        path: 'storage-test',
+        canActivate: [authGuard],
+        loadComponent: () =>
+          import('./pages/storage-test/storage-test.component').then(
+            (m) => m.StorageTestComponent,
+          ),
+      },
     ],
   },
   {
