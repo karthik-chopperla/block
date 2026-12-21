@@ -9,6 +9,7 @@ import crypto from 'crypto';
 import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
 import { z } from 'zod';
 import { Pool } from 'pg';
+import { initializeLocalStorage, isProductionRuntime } from './local-storage';
 
 const PORT = Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
@@ -30,8 +31,10 @@ const DATA_DIR = path.join(ROOT, 'data');
 const APPS_FILE = path.join(DATA_DIR, 'lawyer-apps.json');
 const DOCUMENTS_FILE = path.join(DATA_DIR, 'documents.json');
 const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
+const ACCESS_ASSIGNMENTS_FILE = path.join(DATA_DIR, 'document-access.json');
 const DATABASE_URL = process.env.DATABASE_URL;
 const NODE_ENV = process.env.NODE_ENV ?? 'development';
+const IS_PRODUCTION = isProductionRuntime(process.env.NODE_ENV, process.env.COMPOSER_DB_URL);
 const HOST = process.env.HOST
   ?? (NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 const pool = DATABASE_URL
@@ -70,15 +73,15 @@ if (NODE_ENV === 'production') {
   }
 }
 
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!fs.existsSync(APPS_FILE)) fs.writeFileSync(APPS_FILE, '[]');
-if (!fs.existsSync(DOCUMENTS_FILE)) fs.writeFileSync(DOCUMENTS_FILE, '[]', { mode: 0o600 });
-if (!fs.existsSync(OWNERSHIP_FILE)) fs.writeFileSync(
-  OWNERSHIP_FILE,
-  JSON.stringify({ lastProcessedBlock: 0, reconciledAt: null, ownership: {} }, null, 2),
-  { mode: 0o600 },
-);
+initializeLocalStorage({
+  production: IS_PRODUCTION,
+  uploadsDir: UPLOADS_DIR,
+  dataDir: DATA_DIR,
+  appsFile: APPS_FILE,
+  documentsFile: DOCUMENTS_FILE,
+  ownershipFile: OWNERSHIP_FILE,
+  assignmentsFile: ACCESS_ASSIGNMENTS_FILE,
+});
 
 type AppStatus = 'pending' | 'approved' | 'rejected';
 
@@ -284,9 +287,6 @@ async function getDocumentRecord(documentId: string): Promise<DocumentRecord | n
   }
   return readDocuments().find((document) => document.id === documentId) ?? null;
 }
-
-const ACCESS_ASSIGNMENTS_FILE = path.join(DATA_DIR, 'document-access.json');
-if (!fs.existsSync(ACCESS_ASSIGNMENTS_FILE)) fs.writeFileSync(ACCESS_ASSIGNMENTS_FILE, '[]', { mode: 0o600 });
 
 interface LawyerDocumentAssignment {
   lawyerWallet: string;
