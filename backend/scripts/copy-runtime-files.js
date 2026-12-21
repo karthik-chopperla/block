@@ -24,3 +24,8 @@ copyAndVerify(
   path.join(backendDirectory, 'migrations', '001_round5_postgres.sql'),
   path.join(distDirectory, 'migrations', '001_round5_postgres.sql'),
 );
+
+const composerEntrypoint = path.join(distDirectory, 'composer-entry.js');
+if (!fs.existsSync(composerEntrypoint)) {
+  throw new Error(`Build artifact is missing Composer entrypoint: ${composerEntrypoint}`);
+}

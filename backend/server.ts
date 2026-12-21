@@ -6,6 +6,7 @@ import { rateLimit } from 'express-rate-limit';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import type { Server } from 'http';
 import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
 import { z } from 'zod';
 import { Pool } from 'pg';
@@ -1430,24 +1431,34 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 export { app, mutateApplications, readApps, reconcileOwnership, getVerifiedCurrentOwner };
 
-if (require.main === module) {
-  void (async () => {
-    if (pool) {
-      const migration = fs.readFileSync(
-        path.join(__dirname, 'migrations', '001_round5_postgres.sql'),
-        'utf-8',
-      );
-      await pool.query(migration);
-    }
-    setInterval(() => {
-      void cleanupExpiredSessions();
-    }, 60 * 60 * 1000).unref();
-    app.listen(PORT, HOST, () => {
+function handleStartupFailure(error: unknown): never {
+  console.error(error instanceof Error ? 'backend startup failed' : 'startup failed');
+  process.exit(1);
+}
+
+export async function startServer(port = PORT, host = HOST): Promise<Server> {
+  if (pool) {
+    const migration = fs.readFileSync(
+      path.join(__dirname, 'migrations', '001_round5_postgres.sql'),
+      'utf-8',
+    );
+    await pool.query(migration);
+  }
+  setInterval(() => {
+    void cleanupExpiredSessions();
+  }, 60 * 60 * 1000).unref();
+
+  return new Promise((resolve, reject) => {
+    const server = app.listen(port, host, () => {
+      server.removeListener('error', reject);
       const protocol = NODE_ENV === 'production' ? 'https' : 'http';
-      console.log(`property-proof-backend listening on ${protocol}://${HOST}:${PORT}`);
+      console.log(`property-proof-backend listening on ${protocol}://${host}:${port}`);
+      resolve(server);
     });
-  })().catch((error) => {
-    console.error(error instanceof Error ? 'database startup failed' : 'startup failed');
-    process.exit(1);
+    server.once('error', reject);
   });
+}
+
+if (require.main === module) {
+  void startServer().catch(handleStartupFailure);
 }

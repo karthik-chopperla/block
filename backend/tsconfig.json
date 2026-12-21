@@ -9,5 +9,5 @@
     "resolveJsonModule": true,
     "outDir": "dist"
   },
-  "include": ["server.ts"]
+  "include": ["server.ts", "composer-entry.ts"]
 }

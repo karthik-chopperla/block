@@ -9,7 +9,7 @@ export default compute({
   build: node({
     module: import.meta.url,
     dir: "dist",
-    entry: "server.js",
+    entry: "composer-entry.js",
     dependencies: "external",
   }),
 });
