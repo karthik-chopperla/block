@@ -27,6 +27,87 @@ import {
   writePostgresOwnershipSyncState,
 } from './ownership-sync-storage';
 
+interface DocumentObjectGetDiagnostic {
+  errorName: string;
+  providerCode?: string;
+  httpStatusCode?: number;
+  objectBody?: 'missing' | 'unreadable';
+}
+
+const SAFE_S3_PROVIDER_CODES = new Set([
+  'AccessDenied',
+  'InvalidAccessKeyId',
+  'SignatureDoesNotMatch',
+  'NoSuchKey',
+  'NotFound',
+  'NoSuchBucket',
+  'SlowDown',
+  'InternalError',
+  'ServiceUnavailable',
+  'RequestTimeout',
+  'NetworkingError',
+  'TimeoutError',
+]);
+
+function safeReadProperty(
+  value: unknown,
+  property: string,
+): unknown {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+    return undefined;
+  }
+  try {
+    return (value as Record<string, unknown>)[property];
+  } catch {
+    return undefined;
+  }
+}
+
+export function documentObjectGetDiagnostic(error: unknown): DocumentObjectGetDiagnostic {
+  const candidateName = safeReadProperty(error, 'name');
+  const errorName = typeof candidateName === 'string'
+    && /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/.test(candidateName)
+    ? candidateName
+    : typeof safeReadProperty(error, 'message') === 'string' ? 'Error' : 'Unknown';
+
+  let providerCode: string | undefined;
+  const candidateCode = safeReadProperty(error, 'code') ?? safeReadProperty(error, 'Code');
+  if (typeof candidateCode === 'string' && SAFE_S3_PROVIDER_CODES.has(candidateCode)) {
+    providerCode = candidateCode;
+  }
+
+  let httpStatusCode: number | undefined;
+  const metadata = safeReadProperty(error, '$metadata');
+  if ((typeof metadata === 'object' && metadata !== null) || typeof metadata === 'function') {
+    const candidateStatus = safeReadProperty(metadata, 'httpStatusCode');
+    if (
+      typeof candidateStatus === 'number'
+      && Number.isInteger(candidateStatus)
+      && candidateStatus >= 100
+      && candidateStatus <= 599
+    ) {
+      httpStatusCode = candidateStatus;
+    }
+  }
+
+  let objectBody: 'missing' | 'unreadable' | undefined;
+  const errorMessage = safeReadProperty(error, 'message');
+  if (typeof errorMessage === 'string') {
+    if (errorMessage === 'Object Store response did not contain a body') {
+      objectBody = 'missing';
+    } else if (errorMessage === 'Object Store returned an unreadable body') {
+      objectBody = 'unreadable';
+    }
+  }
+
+  return {
+    errorName,
+    ...(providerCode ? { providerCode } : {}),
+    ...(httpStatusCode ? { httpStatusCode } : {}),
+    ...(objectBody ? { objectBody } : {}),
+  };
+}
+
 const PORT = Number(process.env.PORT ?? 4500);
 const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
 const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8545';
@@ -1111,8 +1192,8 @@ app.get('/api/documents/:documentId', requireSession, async (req: Request, res: 
   let documentStream: Readable | null;
   try {
     documentStream = await documentObjectStore.get(document.storageFilename);
-  } catch {
-    console.error('document object retrieval failed');
+  } catch (error) {
+    console.error('document object retrieval failed', documentObjectGetDiagnostic(error));
     return res.status(503).json({ error: 'document storage unavailable' });
   }
   if (!documentStream) return res.status(404).json({ error: 'not found' });
