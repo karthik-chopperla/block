@@ -6,8 +6,11 @@ describe('StorageTestComponent', () => {
   let fixture: ComponentFixture<StorageTestComponent>;
   let component: StorageTestComponent;
   let uploadSpy: jasmine.Spy;
+  let downloadSpy: jasmine.Spy;
+  let viewSpy: jasmine.Spy;
 
   beforeEach(async () => {
+    localStorage.clear();
     uploadSpy = jasmine.createSpy('upload').and.resolveTo({
       filename: 'test',
       documentId: 'document-test-id',
@@ -17,9 +20,14 @@ describe('StorageTestComponent', () => {
       hash: '0xtest',
       url: '/api/documents/document-test-id',
     } satisfies UploadResult);
+    downloadSpy = jasmine.createSpy('download').and.resolveTo();
+    viewSpy = jasmine.createSpy('view').and.resolveTo();
     await TestBed.configureTestingModule({
       imports: [StorageTestComponent],
-      providers: [{ provide: FileService, useValue: { upload: uploadSpy } }],
+      providers: [{
+        provide: FileService,
+        useValue: { upload: uploadSpy, download: downloadSpy, view: viewSpy },
+      }],
     }).compileComponents();
     fixture = TestBed.createComponent(StorageTestComponent);
     component = fixture.componentInstance;
@@ -48,5 +56,45 @@ describe('StorageTestComponent', () => {
     expect(uploadSpy).toHaveBeenCalledWith(file);
     expect(component.documentId()).toBe('document-test-id');
     expect(component.contentHash()).toBe('0xtest');
+    expect(component.existingDocumentId()).toBe('document-test-id');
+    expect(JSON.parse(localStorage.getItem('propertyproof.storage-test.documentIds') ?? '[]'))
+      .toContain('document-test-id');
+  });
+
+  it('downloads a persisted existing document ID', async () => {
+    component.existingDocumentId.set('existing-document-id');
+
+    await component.downloadExisting();
+
+    expect(downloadSpy).toHaveBeenCalledWith('existing-document-id');
+  });
+
+  it('maps unauthorized download failures clearly', async () => {
+    component.existingDocumentId.set('existing-document-id');
+    downloadSpy.and.rejectWith(new Error('Document download failed: 401'));
+
+    await component.downloadExisting();
+
+    expect(component.status()).toContain('Unauthorized');
+  });
+
+  it('maps forbidden download failures clearly', async () => {
+    component.existingDocumentId.set('existing-document-id');
+    downloadSpy.and.rejectWith(new Error('Document download failed: 403'));
+
+    await component.downloadExisting();
+
+    expect(component.status()).toContain('Not authorized');
+  });
+
+  it('maps missing and server download failures clearly', async () => {
+    component.existingDocumentId.set('existing-document-id');
+    downloadSpy.and.rejectWith(new Error('Document download failed: 404'));
+    await component.downloadExisting();
+    expect(component.status()).toBe('Document not found.');
+
+    downloadSpy.and.rejectWith(new Error('Document download failed: 503'));
+    await component.downloadExisting();
+    expect(component.status()).toContain('Server error');
   });
 });

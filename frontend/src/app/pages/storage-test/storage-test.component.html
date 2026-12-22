@@ -17,6 +17,37 @@
 
   <p class="status" role="status">{{ status() }}</p>
 
+  <section class="existing-document">
+    <label for="existing-document-id">Document ID</label>
+    <input
+      id="existing-document-id"
+      type="text"
+      [value]="existingDocumentId()"
+      [disabled]="downloading() || viewing()"
+      (input)="setExistingDocumentId($event)"
+      placeholder="Paste a document ID"
+    />
+    <button type="button" [disabled]="downloading() || viewing() || !existingDocumentId()" (click)="downloadExisting()">
+      {{ downloading() ? 'Downloading...' : 'Download Existing PDF' }}
+    </button>
+    <button type="button" [disabled]="downloading() || viewing() || !existingDocumentId()" (click)="view()">
+      {{ viewing() ? 'Opening...' : 'View PDF' }}
+    </button>
+  </section>
+
+  @if (testDocumentIds().length) {
+    <section class="saved-document-ids">
+      <h2>Saved test document IDs</h2>
+      <ul>
+        @for (id of testDocumentIds(); track id) {
+          <li>
+            <button type="button" (click)="selectTestDocumentId(id)">{{ id }}</button>
+          </li>
+        }
+      </ul>
+    </section>
+  }
+
   @if (documentId()) {
     <dl>
       <dt>Document ID</dt>
@@ -24,8 +55,5 @@
       <dt>Content hash</dt>
       <dd>{{ contentHash() }}</dd>
     </dl>
-    <button type="button" [disabled]="downloading()" (click)="download()">
-      {{ downloading() ? 'Downloading...' : 'Download PDF' }}
-    </button>
   }
 </main>

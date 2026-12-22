@@ -58,7 +58,25 @@ export class FileService {
     link.href = objectUrl;
     link.download = 'property-document.pdf';
     link.click();
-    URL.revokeObjectURL(objectUrl);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1_000);
+  }
+
+  async view(documentId: string): Promise<void> {
+    const viewWindow = window.open('', '_blank');
+    if (!viewWindow) {
+      throw new Error('The PDF view window was blocked.');
+    }
+    const res = await fetch(`${BACKEND_URL}/api/documents/${encodeURIComponent(documentId)}`, {
+      headers: { Authorization: `Bearer ${this.auth.getBackendToken()}` },
+    });
+    if (!res.ok) {
+      viewWindow.close();
+      throw new Error(`Document download failed: ${res.status}`);
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    viewWindow.location.href = objectUrl;
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   }
 
   async downloadUrl(fileURL: string): Promise<void> {
