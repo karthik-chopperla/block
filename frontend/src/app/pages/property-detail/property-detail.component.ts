@@ -1,7 +1,8 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { ActivatedRoute, RouterLink } from '@angular/router';
-import { ContractService, RevisionView } from '../../services/contract.service';
+import { RevisionView } from '../../services/contract.service';
 import { FileService } from '../../services/file.service';
+import { PropertyService } from '../../services/property.service';
 
 @Component({
   selector: 'app-property-detail',
@@ -12,8 +13,8 @@ import { FileService } from '../../services/file.service';
 })
 export class PropertyDetailComponent implements OnInit {
   private route = inject(ActivatedRoute);
-  private contract = inject(ContractService);
   private fileService = inject(FileService);
+  private propertyService = inject(PropertyService);
 
   propertyId = signal<string>('');
   history = signal<RevisionView[]>([]);
@@ -31,13 +32,17 @@ export class PropertyDetailComponent implements OnInit {
     }
 
     try {
-      const [history, owner] = await Promise.all([
-        this.contract.getHistory(id),
-        this.contract.getCurrentOwner(id),
-      ]);
-      this.history.set(history);
-      this.currentOwner.set(owner);
-      if (history.length === 0) {
+      const property = await this.propertyService.getProperty(id);
+      this.history.set(property.history.map((revision) => ({
+        docHash: revision.docHash,
+        recordedOwner: revision.recordedOwner,
+        timestamp: revision.timestamp,
+        note: revision.note,
+        submitter: revision.submitter,
+        fileURL: revision.fileURL,
+      })));
+      this.currentOwner.set(property.currentOwner);
+      if (property.history.length === 0) {
         this.error.set('No record found for that property ID.');
       }
     } catch (e: any) {

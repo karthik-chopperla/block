@@ -1,8 +1,17 @@
-import { ethers, artifacts } from "hardhat";
+import { artifacts, ethers, network } from "hardhat";
 import * as fs from "fs";
 import * as path from "path";
 
+const SEPOLIA_CHAIN_ID = 11155111n;
+
 async function main() {
+  const connectedNetwork = await ethers.provider.getNetwork();
+  if (network.name !== "sepolia" || connectedNetwork.chainId !== SEPOLIA_CHAIN_ID) {
+    throw new Error(
+      `Refusing deployment: expected Sepolia (chain ID ${SEPOLIA_CHAIN_ID}), connected to ${network.name} (chain ID ${connectedNetwork.chainId})`,
+    );
+  }
+
   const [deployer] = await ethers.getSigners();
   console.log("Deploying with account:", deployer.address);
 
@@ -13,17 +22,23 @@ async function main() {
   const address = await contract.getAddress();
   console.log("PropertyProof deployed to:", address);
 
-  // Write address + ABI into the Angular app for easy consumption.
   const artifact = await artifacts.readArtifact("PropertyProof");
-  const runtimeBytecodeHash = ethers.keccak256(artifact.deployedBytecode);
+  const runtimeBytecode = await ethers.provider.getCode(address);
+  if (!runtimeBytecode || runtimeBytecode === "0x") {
+    throw new Error(`No runtime bytecode found at deployed address ${address}`);
+  }
+  const runtimeBytecodeHash = ethers.keccak256(runtimeBytecode);
+  if (runtimeBytecodeHash !== ethers.keccak256(artifact.deployedBytecode)) {
+    throw new Error("Deployed runtime bytecode does not match the compiled PropertyProof artifact");
+  }
   const out = {
     address,
     expectedAddress: address,
     abi: artifact.abi,
     runtimeBytecodeHash,
-    runtimeBytecodeLength: (artifact.deployedBytecode.length - 2) / 2,
-    chainId: 31337,
-    network: "localhost",
+    runtimeBytecodeLength: (runtimeBytecode.length - 2) / 2,
+    chainId: Number(connectedNetwork.chainId),
+    network: network.name,
   };
 
   const outDir = path.join(__dirname, "..", "frontend", "src", "assets");

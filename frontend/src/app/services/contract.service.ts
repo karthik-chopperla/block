@@ -83,6 +83,8 @@ export class ContractService {
     note: string,
     recordedOwner: string,
     fileURL: string,
+    onSubmitted?: (transactionHash: string) => Promise<void>,
+    onFailed?: (transactionHash: string) => Promise<void>,
   ): Promise<string> {
     await this.auth.ensureNetwork();
     const tx = await this.writeContract()['registerProperty'](
@@ -92,7 +94,20 @@ export class ContractService {
       recordedOwner,
       fileURL,
     );
-    await tx.wait();
+    try {
+      await onSubmitted?.(tx.hash);
+    } catch {
+      // Transaction submission remains valid even if the backend tracking call fails.
+    }
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) {
+      try {
+        await onFailed?.(tx.hash);
+      } catch {
+        // Preserve the revert/failure result over tracking callback failures.
+      }
+      throw new Error('Property registration transaction reverted or failed.');
+    }
     return tx.hash;
   }
 
@@ -101,6 +116,8 @@ export class ContractService {
     docHash: string,
     note: string,
     fileURL: string,
+    onSubmitted?: (transactionHash: string) => Promise<void>,
+    onFailed?: (transactionHash: string) => Promise<void>,
   ): Promise<string> {
     await this.auth.ensureNetwork();
     const tx = await this.writeContract()['amendProperty'](
@@ -109,14 +126,45 @@ export class ContractService {
       note,
       fileURL,
     );
-    await tx.wait();
+    try {
+      await onSubmitted?.(tx.hash);
+    } catch {
+      // Transaction submission remains valid even if backend tracking fails.
+    }
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) {
+      try {
+        await onFailed?.(tx.hash);
+      } catch {
+        // Preserve the revert/failure result over tracking callback failures.
+      }
+      throw new Error('Property amendment transaction reverted or failed.');
+    }
     return tx.hash;
   }
 
-  async transferOwnership(propertyId: string, newOwner: string): Promise<string> {
+  async transferOwnership(
+    propertyId: string,
+    newOwner: string,
+    onSubmitted?: (transactionHash: string) => Promise<void>,
+    onFailed?: (transactionHash: string) => Promise<void>,
+  ): Promise<string> {
     await this.auth.ensureNetwork();
     const tx = await this.writeContract()['transferOwnership'](propertyId, newOwner);
-    await tx.wait();
+    try {
+      await onSubmitted?.(tx.hash);
+    } catch {
+      // Transaction submission remains valid even if backend tracking fails.
+    }
+    const receipt = await tx.wait();
+    if (!receipt || receipt.status !== 1) {
+      try {
+        await onFailed?.(tx.hash);
+      } catch {
+        // Preserve the revert/failure result over tracking callback failures.
+      }
+      throw new Error('Ownership transfer transaction reverted or failed.');
+    }
     return tx.hash;
   }
 

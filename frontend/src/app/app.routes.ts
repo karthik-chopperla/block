@@ -60,6 +60,22 @@ export const routes: Routes = [
             (m) => m.PendingApprovalComponent,
           ),
       },
+      {
+        path: 'storage-test',
+        canActivate: [authGuard],
+        loadComponent: () =>
+          import('./pages/storage-test/storage-test.component').then(
+            (m) => m.StorageTestComponent,
+          ),
+      },
+      {
+        path: 'documents',
+        canActivate: [authGuard],
+        loadComponent: () =>
+          import('./pages/document-library/document-library.component').then(
+            (m) => m.DocumentLibraryComponent,
+          ),
+      },
     ],
   },
   {
@@ -83,6 +99,13 @@ export const routes: Routes = [
           import(
             './pages/admin-lawyer-applications/admin-lawyer-applications.component'
           ).then((m) => m.AdminLawyerApplicationsComponent),
+      },
+      {
+        path: 'assignments',
+        loadComponent: () =>
+          import('./pages/admin-assignments/admin-assignments.component').then(
+            (m) => m.AdminAssignmentsComponent,
+          ),
       },
       {
         path: 'pending-submissions',
@@ -140,6 +163,13 @@ export const routes: Routes = [
           import(
             './pages/lawyer-submit-amendment/lawyer-submit-amendment.component'
           ).then((m) => m.LawyerSubmitAmendmentComponent),
+      },
+      {
+        path: 'reviews',
+        loadComponent: () =>
+          import('./pages/lawyer-reviews/lawyer-reviews.component').then(
+            (m) => m.LawyerReviewsComponent,
+          ),
       },
     ],
   },

@@ -3,24 +3,389 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import supertest from 'supertest';
 import { Wallet } from 'ethers';
+import { PDFDocument } from 'pdf-lib';
+import { PrivateDocumentObjectStore } from '../document-object-store';
 
 let app: any;
 let request: any;
 let mutateApplications: any;
 let readApps: any;
+const browserOrigin = 'http://127.0.0.1:4200';
+const storedObjects = new Map<string, Buffer>();
+const storedDocuments = new Map<string, any>();
+const documentLifecycleEvents: Array<Record<string, unknown> & { documentId: string }> = [];
+let objectGetCount = 0;
+
+async function testPdf(): Promise<Buffer> {
+  const document = await PDFDocument.create();
+  document.addPage();
+  return Buffer.from(await document.save());
+}
 
 before(async () => {
   process.env.NODE_ENV = 'test';
+  delete process.env.DATABASE_URL;
+  delete process.env.DATABASE_SSL;
+  delete process.env.COMPOSER_DB_URL;
+  process.env.RPC_URL = 'http://127.0.0.1:1';
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
-  ({ app, mutateApplications, readApps } = await import('../server'));
+  const server = await import('../server');
+  ({ app, mutateApplications, readApps } = server);
+  server.configureLawyerRoleVerifierForTests(async () => false);
+  const objectStore: PrivateDocumentObjectStore = {
+    async put(key, body) {
+      storedObjects.set(key, Buffer.from(body));
+    },
+    async get(key) {
+      objectGetCount += 1;
+      const body = storedObjects.get(key);
+      return body ? Readable.from([body]) : null;
+    },
+    async delete(key) {
+      storedObjects.delete(key);
+    },
+    async list() {
+      return {
+        objects: [...storedObjects.keys()].map((key) => ({ key, lastModified: new Date() })),
+        continuationToken: null,
+      };
+    },
+  };
+  server.configureDocumentStorageForTests(objectStore, {
+    async insert(document) {
+      storedDocuments.set(document.id, document);
+    },
+    async updateLifecycle(documentId, patch) {
+      const document = storedDocuments.get(documentId);
+      if (!document) throw new Error('document not found');
+      storedDocuments.set(documentId, { ...document, ...patch });
+    },
+    async addLifecycleEvent(event) {
+      documentLifecycleEvents.push({ ...event });
+    },
+    async listEvents(documentId) {
+      return documentLifecycleEvents.filter((event) => event.documentId === documentId) as any[];
+    },
+    async find(documentId) {
+      return storedDocuments.get(documentId) ?? null;
+    },
+    async list() {
+      return [...storedDocuments.values()];
+    },
+  });
   request = supertest(app);
+});
+
+async function authenticateBrowser(wallet: Pick<Wallet, 'address' | 'signMessage'>): Promise<string> {
+  const challenge = await request
+    .post('/api/auth/challenge')
+    .set('Origin', browserOrigin)
+    .send({ address: wallet.address });
+  assert.equal(challenge.status, 200);
+  const signature = await wallet.signMessage(challenge.body.message);
+  const verified = await request
+    .post('/api/auth/verify')
+    .set('Origin', browserOrigin)
+    .send({ address: wallet.address, signature });
+  assert.equal(verified.status, 200);
+  assert.equal('token' in verified.body, false);
+  return String(verified.headers['set-cookie'][0]).split(';')[0];
+}
+
+test('session probe returns authenticated address and admin role', async () => {
+  const wallet = Wallet.createRandom();
+  const adminAddress = wallet.address;
+  process.env.ADMIN_ADDRESS = adminAddress;
+  const challenge = await request.post('/api/auth/challenge').send({ address: adminAddress });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const session = await request.post('/api/auth/verify').send({
+    address: adminAddress,
+    signature,
+  });
+  assert.equal(session.status, 200);
+
+  const probe = await request
+    .get('/api/auth/session')
+    .set('Authorization', `Bearer ${session.body.token}`);
+  assert.equal(probe.status, 200);
+  assert.equal(probe.body.address, adminAddress.toLowerCase());
+  assert.equal(probe.body.role, 'admin');
+  assert.equal(typeof probe.body.expiresAt, 'number');
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+});
+
+test('mocked Express acceptance: browser session, lawyer application decision, PDF lifecycle, and access controls', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  const admin = Wallet.createRandom();
+  const applicant = Wallet.createRandom();
+  const otherWallet = Wallet.createRandom();
+  process.env.ADMIN_ADDRESS = admin.address.toLowerCase();
+  let applicationId = '';
+  let documentId = '';
+  try {
+    const applicantCookie = await authenticateBrowser(applicant);
+    const initialSession = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(initialSession.status, 200);
+    assert.equal(initialSession.body.role, 'citizen');
+
+    const application = await request
+      .post('/api/lawyer-applications')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie)
+      .send({
+        fullName: 'Acceptance Applicant',
+        email: `${applicant.address.slice(2, 14)}@example.test`,
+        walletAddress: applicant.address,
+        barLicenseNumber: `BAR-${applicant.address.slice(2, 10)}`,
+        jurisdiction: 'Acceptance Test',
+        reason: 'Acceptance workflow',
+      });
+    assert.equal(application.status, 201);
+    applicationId = application.body.id;
+
+    const pendingSession = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(pendingSession.status, 200);
+    assert.equal(pendingSession.body.role, 'pending-lawyer');
+
+    const adminCookie = await authenticateBrowser(admin);
+    const rejected = await request
+      .post(`/api/lawyer-applications/${applicationId}/mark-rejected`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', adminCookie)
+      .send({ reason: 'Acceptance rejection' });
+    assert.equal(rejected.status, 200);
+    assert.equal(rejected.body.status, 'rejected');
+
+    const applicationStatus = await request
+      .get(`/api/lawyer-applications/by-wallet/${applicant.address}`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(applicationStatus.status, 200);
+    assert.equal(applicationStatus.body[0].status, 'rejected');
+    assert.equal(applicationStatus.body[0].rejectReason, 'Acceptance rejection');
+
+    const restoredAfterDecision = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(restoredAfterDecision.status, 200);
+    assert.equal(restoredAfterDecision.body.role, 'citizen');
+
+    const pdf = await testPdf();
+    const uploaded = await request
+      .post('/api/files/upload')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie)
+      .attach('file', pdf, { filename: 'acceptance.pdf', contentType: 'application/pdf' });
+    assert.equal(uploaded.status, 201);
+    documentId = uploaded.body.documentId;
+
+    const documents = await request
+      .get('/api/documents')
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(documents.status, 200);
+    assert.ok(documents.body.documents.some((item: any) => item.id === uploaded.body.documentId));
+
+    const preview = await request
+      .get(`/api/documents/${uploaded.body.documentId}?disposition=inline`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(preview.status, 200);
+    assert.match(preview.headers['content-disposition'], /inline/);
+    assert.deepEqual(preview.body, pdf);
+
+    const integrity = await request
+      .get(`/api/documents/${uploaded.body.documentId}/integrity`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(integrity.status, 200);
+    assert.equal(integrity.body.byteIntegrity, 'verified');
+    assert.equal(integrity.body.blockchainVerification.status, 'not_applicable');
+
+    const otherCookie = await authenticateBrowser(otherWallet);
+    const denied = await request
+      .get(`/api/documents/${uploaded.body.documentId}`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', otherCookie);
+    assert.equal(denied.status, 403);
+
+    const archived = await request
+      .delete(`/api/documents/${uploaded.body.documentId}`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie)
+      .send({ reason: 'acceptance retention test' });
+    assert.equal(archived.status, 200);
+    assert.equal(archived.body.lifecycleStatus, 'archived');
+    assert.ok(storedObjects.size > 0, 'archival must retain private object bytes');
+
+    const archivedHistory = await request
+      .get(`/api/documents/${uploaded.body.documentId}/history`)
+      .set('Origin', browserOrigin)
+      .set('Cookie', applicantCookie);
+    assert.equal(archivedHistory.status, 200);
+    assert.ok(archivedHistory.body.some((event: any) => event.action === 'archived'));
+  } finally {
+    if (applicationId) {
+      await mutateApplications((applications: any[]) => {
+        const remaining = applications.filter((item) => item.id !== applicationId);
+        applications.splice(0, applications.length, ...remaining);
+        return { value: null, status: 200 };
+      });
+    }
+    if (documentId) {
+      const document = storedDocuments.get(documentId);
+      if (document) storedObjects.delete(document.storageFilename);
+      storedDocuments.delete(documentId);
+      for (let index = documentLifecycleEvents.length - 1; index >= 0; index -= 1) {
+        if (documentLifecycleEvents[index].documentId === documentId) {
+          documentLifecycleEvents.splice(index, 1);
+        }
+      }
+    }
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('session probe rejects invalid and revoked sessions', async () => {
+  const invalid = await request
+    .get('/api/auth/session')
+    .set('Authorization', 'Bearer invalid');
+  assert.equal(invalid.status, 401);
+
+  const wallet = Wallet.createRandom();
+  const challenge = await request.post('/api/auth/challenge').send({ address: wallet.address });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const session = await request.post('/api/auth/verify').send({
+    address: wallet.address,
+    signature,
+  });
+  await request
+    .post('/api/auth/logout')
+    .set('Authorization', `Bearer ${session.body.token}`);
+  const revoked = await request
+    .get('/api/auth/session')
+    .set('Authorization', `Bearer ${session.body.token}`);
+  assert.equal(revoked.status, 401);
+});
+
+test('browser sessions are restored from HttpOnly cookies and reject cookie CSRF', async () => {
+  const wallet = Wallet.createRandom();
+  const origin = 'http://127.0.0.1:4200';
+  process.env.ADMIN_ADDRESS = wallet.address.toLowerCase();
+  const challenge = await request
+    .post('/api/auth/challenge')
+    .set('Origin', origin)
+    .send({ address: wallet.address });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const verified = await request
+    .post('/api/auth/verify')
+    .set('Origin', origin)
+    .send({ address: wallet.address, signature });
+
+  assert.equal(verified.status, 200);
+  assert.equal('token' in verified.body, false);
+  const setCookie = String(verified.headers['set-cookie'][0]);
+  assert.match(setCookie, /HttpOnly/i);
+  assert.match(setCookie, /SameSite=Lax/i);
+  const cookie = setCookie.split(';')[0];
+
+  const restored = await request
+    .get('/api/auth/session')
+    .set('Origin', origin)
+    .set('Cookie', cookie);
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.address, wallet.address.toLowerCase());
+  assert.equal(restored.body.role, 'admin');
+
+  const csrf = await request
+    .post('/api/auth/logout')
+    .set('Cookie', cookie);
+  assert.equal(csrf.status, 403);
+
+  const logout = await request
+    .post('/api/auth/logout')
+    .set('Origin', origin)
+    .set('Cookie', cookie);
+  assert.equal(logout.status, 200);
+  assert.match(String(logout.headers['set-cookie'][0]), /Max-Age=0/);
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
 });
 
 test('lawyer application list rejects unauthenticated callers', async () => {
   const response = await request.get('/api/lawyer-applications');
   assert.equal(response.status, 401);
+});
+
+test('review and assignment APIs reject unauthenticated callers', async () => {
+  const responses = await Promise.all([
+    request.get('/api/lawyer/assignments'),
+    request.get('/api/lawyer/reviews'),
+    request.post('/api/lawyer/reviews').send({
+      assignmentId: '1',
+      recommendation: 'approve',
+      content: 'Unauthorized',
+    }),
+    request.get('/api/admin/assignments'),
+    request.get('/api/admin/assignment-options'),
+    request.post('/api/admin/assignments').send({
+      lawyerWallet: '0x0000000000000000000000000000000000000002',
+      propertyId: 'parcel-1',
+    }),
+    request.get('/api/admin/reviews'),
+  ]);
+  assert.deepEqual(responses.map((response: any) => response.status), Array(7).fill(401));
+});
+
+test('citizen cannot access administrator assignment or review controls', async () => {
+  const wallet = Wallet.createRandom();
+  const challenge = await request
+    .post('/api/auth/challenge')
+    .send({ address: wallet.address });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const verified = await request
+    .post('/api/auth/verify')
+    .send({ address: wallet.address, signature });
+
+  const [assignments, reviews] = await Promise.all([
+    request.get('/api/admin/assignments')
+      .set('Authorization', `Bearer ${verified.body.token}`),
+    request.get('/api/admin/reviews')
+      .set('Authorization', `Bearer ${verified.body.token}`),
+  ]);
+  assert.equal(assignments.status, 403);
+  assert.equal(reviews.status, 403);
+});
+
+test('authenticated review submissions reject malformed input before storage access', async () => {
+  const wallet = Wallet.createRandom();
+  const challenge = await request
+    .post('/api/auth/challenge')
+    .send({ address: wallet.address });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const verified = await request
+    .post('/api/auth/verify')
+    .send({ address: wallet.address, signature });
+
+  const response = await request
+    .post('/api/lawyer/reviews')
+    .set('Authorization', `Bearer ${verified.body.token}`)
+    .send({
+      assignmentId: 'not-an-assignment-id',
+      recommendation: 'fabricated',
+      content: '',
+    });
+  assert.equal(response.status, 400);
 });
 
 test('file upload rejects unauthenticated callers', async () => {
@@ -68,6 +433,50 @@ test('wallet cannot submit an application for another address', async () => {
   assert.equal(response.status, 403);
 });
 
+test('administrator cannot approve or reject their own lawyer application', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  const adminWallet = Wallet.createRandom();
+  process.env.ADMIN_ADDRESS = adminWallet.address;
+  try {
+    const challenge = await request
+      .post('/api/auth/challenge')
+      .send({ address: adminWallet.address });
+    const signature = await adminWallet.signMessage(challenge.body.message);
+    const verified = await request
+      .post('/api/auth/verify')
+      .send({ address: adminWallet.address, signature });
+    assert.equal(verified.status, 200);
+
+    const application = await request
+      .post('/api/lawyer-applications')
+      .set('Authorization', `Bearer ${verified.body.token}`)
+      .send({
+        fullName: 'Administrator Applicant',
+        email: 'admin-applicant@example.com',
+        walletAddress: adminWallet.address,
+        barLicenseNumber: 'BAR-ADMIN-1',
+        jurisdiction: 'Test',
+        reason: '',
+      });
+    assert.equal(application.status, 201);
+
+    const rejected = await request
+      .post(`/api/lawyer-applications/${application.body.id}/mark-rejected`)
+      .set('Authorization', `Bearer ${verified.body.token}`)
+      .send({ reason: 'Self review test' });
+    assert.equal(rejected.status, 403);
+    assert.equal(rejected.body.error, 'cannot review your own lawyer application');
+
+    const approved = await request
+      .post(`/api/lawyer-applications/${application.body.id}/mark-approved`)
+      .set('Authorization', `Bearer ${verified.body.token}`);
+    assert.equal(approved.status, 403);
+    assert.equal(approved.body.error, 'cannot review your own lawyer application');
+  } finally {
+    process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
 test('HTML uploads are rejected', async () => {
   const wallet = Wallet.createRandom();
   const challenge = await request
@@ -96,14 +505,29 @@ test('PDF uploads are accepted and downloaded only through protected document ro
   const verified = await request
     .post('/api/auth/verify')
     .send({ address: wallet.address, signature });
+  const pdf = await testPdf();
   const uploaded = await request
     .post('/api/files/upload')
     .set('Authorization', `Bearer ${verified.body.token}`)
-    .attach('file', Buffer.from('%PDF-1.7\ntest'), {
+    .attach('file', pdf, {
       filename: 'proof.pdf',
       contentType: 'application/pdf',
     });
-  assert.equal(uploaded.status, 200);
+  assert.equal(uploaded.status, 201);
+  assert.equal(uploaded.body.hash, `0x${crypto.createHash('sha256').update(pdf).digest('hex')}`);
+  const storedDocument = storedDocuments.get(uploaded.body.documentId);
+  assert.match(storedDocument.storageFilename, /^documents\/[a-f0-9-]+\.pdf$/);
+  assert.deepEqual(storedObjects.get(storedDocument.storageFilename), pdf);
+
+  const library = await request
+    .get('/api/documents')
+    .set('Authorization', `Bearer ${verified.body.token}`);
+  assert.equal(library.status, 200);
+  const listedDocument = library.body.documents.find(
+    (document: any) => document.id === uploaded.body.documentId,
+  );
+  assert.ok(listedDocument);
+  assert.equal('storageFilename' in listedDocument, false);
 
   const anonymous = await request.get(
     `/api/documents/${uploaded.body.documentId}`,
@@ -116,6 +540,48 @@ test('PDF uploads are accepted and downloaded only through protected document ro
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers['content-disposition'], /attachment/);
   assert.equal(downloaded.headers['x-content-type-options'], 'nosniff');
+
+  const integrity = await request
+    .get(`/api/documents/${uploaded.body.documentId}/integrity`)
+    .set('Authorization', `Bearer ${verified.body.token}`);
+  assert.equal(integrity.status, 200);
+  assert.equal(integrity.body.byteIntegrity, 'verified');
+  assert.equal(integrity.body.blockchainVerification.status, 'not_applicable');
+
+  const getCountAfterOwnerDownload = objectGetCount;
+  const otherWallet = Wallet.createRandom();
+  const otherChallenge = await request
+    .post('/api/auth/challenge')
+    .send({ address: otherWallet.address });
+  const otherSignature = await otherWallet.signMessage(otherChallenge.body.message);
+  const otherSession = await request
+    .post('/api/auth/verify')
+    .send({ address: otherWallet.address, signature: otherSignature });
+  const unauthorized = await request
+    .get(`/api/documents/${uploaded.body.documentId}`)
+    .set('Authorization', `Bearer ${otherSession.body.token}`);
+  assert.equal(unauthorized.status, 403);
+  assert.equal(objectGetCount, getCountAfterOwnerDownload);
+
+  const unauthorizedArchive = await request
+    .delete(`/api/documents/${uploaded.body.documentId}`)
+    .set('Authorization', `Bearer ${otherSession.body.token}`)
+    .send({ reason: 'unauthorized test' });
+  assert.equal(unauthorizedArchive.status, 403);
+
+  const archived = await request
+    .delete(`/api/documents/${uploaded.body.documentId}`)
+    .set('Authorization', `Bearer ${verified.body.token}`)
+    .send({ reason: 'retention test' });
+  assert.equal(archived.status, 200);
+  assert.equal(archived.body.lifecycleStatus, 'archived');
+  assert.equal(storedObjects.has(storedDocument.storageFilename), true);
+
+  storedObjects.set(storedDocument.storageFilename, Buffer.from('tampered bytes'));
+  const tamperedDownload = await request
+    .get(`/api/documents/${uploaded.body.documentId}`)
+    .set('Authorization', `Bearer ${verified.body.token}`);
+  assert.equal(tamperedDownload.status, 502);
 });
 
 test('logout revokes the token and repeated logout is safe', async () => {
@@ -329,11 +795,11 @@ test('another wallet cannot download a private document', async () => {
   const uploaded = await request
     .post('/api/files/upload')
     .set('Authorization', `Bearer ${ownerSession.body.token}`)
-    .attach('file', Buffer.from('%PDF-1.7\nprivate'), {
+    .attach('file', await testPdf(), {
       filename: 'private.pdf',
       contentType: 'application/pdf',
     });
-  assert.equal(uploaded.status, 200);
+  assert.equal(uploaded.status, 201);
 
   const other = Wallet.createRandom();
   const otherChallenge = await request
@@ -358,7 +824,7 @@ test('unassigned lawyer cannot download a private document', async () => {
     .send({ address: owner.address, signature: ownerSignature });
   const uploaded = await request.post('/api/files/upload')
     .set('Authorization', `Bearer ${ownerSession.body.token}`)
-    .attach('file', Buffer.from('%PDF-1.7\nassigned-test'), {
+    .attach('file', await testPdf(), {
       filename: 'assigned-test.pdf',
       contentType: 'application/pdf',
     });
@@ -382,7 +848,10 @@ test('unassigned lawyer cannot download a private document', async () => {
   assert.equal(denied.status, 403);
 });
 
-test('assignment rejects a wallet not registered as an on-chain lawyer', async () => {
+test(
+  'assignment rejects a wallet not registered as an on-chain lawyer',
+  { skip: !process.env.RPC_INTEGRATION_URL },
+  async () => {
   const admin = Wallet.createRandom();
   process.env.ADMIN_ADDRESS = admin.address.toLowerCase();
 
@@ -399,12 +868,12 @@ test('assignment rejects a wallet not registered as an on-chain lawyer', async (
 
   const uploaded = await request.post('/api/files/upload')
     .set('Authorization', `Bearer ${ownerSession.body.token}`)
-    .attach('file', Buffer.from('%PDF-1.7\nassigned'), {
+    .attach('file', await testPdf(), {
       filename: 'assigned.pdf',
       contentType: 'application/pdf',
     })
     .field('propertyId', 'PLOT-A');
-  assert.equal(uploaded.status, 200);
+  assert.equal(uploaded.status, 201);
 
   const lawyer = Wallet.createRandom();
   const assigned = await request.post('/api/documents/assignments')
@@ -413,7 +882,8 @@ test('assignment rejects a wallet not registered as an on-chain lawyer', async (
   assert.equal([409, 503].includes(assigned.status), true);
 
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
-});
+  },
+);
 
 test('unauthenticated assignment attempt is rejected', async () => {
   const response = await request.post('/api/documents/assignments')

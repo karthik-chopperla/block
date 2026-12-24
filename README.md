@@ -30,6 +30,8 @@ The trust today is *"do you trust this office?"*. With PropertyProof, it shifts 
 
 The PDF never leaves the user's machine without their action — and even then it goes only to the backend, never to the public chain. Only its 32-byte fingerprint is on-chain.
 
+Temporary authenticated Object Store verification page: `/storage-test`.
+
 ---
 
 ## Target audience — who benefits, and how

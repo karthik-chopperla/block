@@ -41,4 +41,12 @@
       {{ s.msg }}
     </div>
   }
+
+  @if (transactionHash()) {
+    <div class="transaction-status">
+      <code>{{ transactionHash() }}</code>
+      <span>Status: {{ transactionStatus() || 'unavailable' }}</span>
+      <button type="button" (click)="refreshTransaction()">Refresh transaction</button>
+    </div>
+  }
 </section>

@@ -9,6 +9,7 @@
       <div class="group-label">Registrar</div>
       <a routerLink="/admin" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Overview</a>
       <a routerLink="/admin/lawyer-applications" routerLinkActive="active">Lawyer applications</a>
+      <a routerLink="/admin/assignments" routerLinkActive="active">Assignments & reviews</a>
       <a routerLink="/admin/pending-submissions" routerLinkActive="active">Pending submissions</a>
       <a routerLink="/admin/register" routerLinkActive="active">Register property</a>
       <a routerLink="/admin/amend" routerLinkActive="active">Amend property</a>
@@ -20,9 +21,11 @@
       <a routerLink="/lawyer" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">My submissions</a>
       <a routerLink="/lawyer/submit-registration" routerLinkActive="active">Submit registration</a>
       <a routerLink="/lawyer/submit-amendment" routerLinkActive="active">Submit amendment</a>
+      <a routerLink="/lawyer/reviews" routerLinkActive="active">Reviews & recommendations</a>
     }
 
     <div class="group-label">Public</div>
+    <a routerLink="/documents" routerLinkActive="active">Document library</a>
     <a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Search</a>
     <a routerLink="/verify" routerLinkActive="active">Verify</a>
     <a routerLink="/history" routerLinkActive="active">History</a>

@@ -30,6 +30,25 @@
       }
     </div>
 
+    <h3>Decision history</h3>
+    @if (historyError()) {
+      <div class="status err">{{ historyError() }}</div>
+    } @else if (history().length === 0) {
+      <div class="status">No administrator decision has been recorded yet.</div>
+    } @else {
+      <div class="card">
+        @for (decision of history(); track $index) {
+          <div class="row">
+            <span class="label">{{ decision.previousStatus | uppercase }} → {{ decision.newStatus | uppercase }}</span>
+            <span>{{ formatDate(decision.occurredAt) }}</span>
+          </div>
+          @if (decision.reason) {
+            <div class="row reject"><span class="label">Reason</span><span>{{ decision.reason }}</span></div>
+          }
+        }
+      </div>
+    }
+
     <button (click)="refresh()">Check status again</button>
     <a routerLink="/" class="back-link">← Back to public site</a>
   } @else if (!busy()) {

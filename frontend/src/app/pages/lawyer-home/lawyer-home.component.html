@@ -42,4 +42,33 @@
       }
     </div>
   }
+
+  <h3>Documents available to review</h3>
+  @if (documentsBusy()) {
+    <div class="status">Loading documents…</div>
+  }
+  @if (documentsError()) {
+    <div class="status err">{{ documentsError() }}</div>
+  }
+  @if (!documentsBusy() && !documentsError() && documents().length === 0) {
+    <div class="status">No documents are currently assigned or otherwise available to your wallet.</div>
+  }
+  @if (documents().length > 0) {
+    <div class="subs">
+      @for (document of documents(); track document.id) {
+        <div class="sub-card">
+          <div class="row"><span>Document</span><span>{{ document.originalName }}</span></div>
+          @if (document.propertyId) {
+            <div class="row"><span>Property</span><span>{{ document.propertyId }}</span></div>
+          }
+          @if (document.applicationId) {
+            <div class="row"><span>Application</span><span>{{ document.applicationId }}</span></div>
+          }
+          <div class="row"><span>Uploaded</span><span>{{ formatUploadDate(document.uploadedAt) }}</span></div>
+          <div class="row"><span>SHA-256</span><code>{{ document.contentHash }}</code></div>
+          <button type="button" class="link-button" (click)="reviewDocument(document.id)">Preview PDF</button>
+        </div>
+      }
+    </div>
+  }
 </section>

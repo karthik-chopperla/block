@@ -16,6 +16,7 @@
       <a routerLink="/signup" class="primary-btn">Sign up</a>
     } @else {
       <span class="email">{{ auth.email() }}</span>
+      <a routerLink="/documents" class="ghost-btn">Documents</a>
       <button class="ghost-btn" (click)="goToDashboard()">Dashboard</button>
       <button class="ghost-btn" (click)="logout()">Logout</button>
     }

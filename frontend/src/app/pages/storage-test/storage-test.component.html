@@ -1,0 +1,82 @@
+<main class="storage-test">
+  <h1>Object Store test</h1>
+  <p>Select one harmless PDF for an authenticated upload test.</p>
+
+  <label for="storage-test-file">PDF file</label>
+  <input
+    id="storage-test-file"
+    type="file"
+    accept="application/pdf,.pdf"
+    [disabled]="busy()"
+    (change)="onFileSelected($event)"
+  />
+
+  <button type="button" [disabled]="busy() || !selectedFile()" (click)="upload()">
+    {{ busy() ? 'Uploading...' : 'Upload PDF' }}
+  </button>
+
+  <p class="status" role="status">{{ status() }}</p>
+
+  <section class="existing-document">
+    <label for="existing-document-id">Document ID</label>
+    <input
+      id="existing-document-id"
+      type="text"
+      [value]="existingDocumentId()"
+      [disabled]="downloading() || viewing()"
+      (input)="setExistingDocumentId($event)"
+      placeholder="Paste a document ID"
+    />
+    <button type="button" [disabled]="downloading() || viewing() || !existingDocumentId()" (click)="downloadExisting()">
+      {{ downloading() ? 'Downloading...' : 'Download Existing PDF' }}
+    </button>
+    <button type="button" [disabled]="downloading() || viewing() || !existingDocumentId()" (click)="view()">
+      {{ viewing() ? 'Opening...' : 'View PDF' }}
+    </button>
+  </section>
+
+  @if (testDocumentIds().length) {
+    <section class="saved-document-ids">
+      <h2>Saved test document IDs</h2>
+      <ul>
+        @for (id of testDocumentIds(); track id) {
+          <li>
+            <button type="button" (click)="selectTestDocumentId(id)">{{ id }}</button>
+          </li>
+        }
+      </ul>
+    </section>
+  }
+
+  <section class="server-library">
+    <h2>Server document library</h2>
+    <button type="button" [disabled]="libraryBusy()" (click)="loadDocumentLibrary()">
+      {{ libraryBusy() ? 'Loading...' : 'Refresh library' }}
+    </button>
+    @if (libraryError()) {
+      <p class="status" role="status">{{ libraryError() }}</p>
+    }
+    @if (serverDocuments().length) {
+      <ul>
+        @for (document of serverDocuments(); track document.id) {
+          <li>
+            <button type="button" (click)="selectTestDocumentId(document.id)">
+              {{ document.originalName }} — {{ document.id }}
+            </button>
+          </li>
+        }
+      </ul>
+    } @else if (!libraryBusy()) {
+      <p>No accessible documents found.</p>
+    }
+  </section>
+
+  @if (documentId()) {
+    <dl>
+      <dt>Document ID</dt>
+      <dd>{{ documentId() }}</dd>
+      <dt>Content hash</dt>
+      <dd>{{ contentHash() }}</dd>
+    </dl>
+  }
+</main>

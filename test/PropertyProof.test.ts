@@ -38,6 +38,77 @@ describe("PropertyProof v2", () => {
     });
   });
 
+  describe("citizen-to-administered property acceptance workflow", () => {
+    async function deployAcceptance() {
+      const [admin, owner1, owner2, lawyer1, stranger] = await ethers.getSigners();
+      const factory = await ethers.getContractFactory("PropertyProof");
+      const contract = (await factory.deploy()) as PropertyProof;
+      await contract.waitForDeployment();
+      return { contract, admin, owner1, owner2, lawyer1, stranger };
+    }
+
+    it("registers, amends, transfers, and retains canonical revision history", async () => {
+      const { contract, admin, owner1, owner2, lawyer1, stranger } = await deployAcceptance();
+      const propertyId = `ACCEPTANCE-${Date.now()}`;
+      const firstHash = ethers.sha256(ethers.toUtf8Bytes("acceptance-registration"));
+      const amendedHash = ethers.sha256(ethers.toUtf8Bytes("acceptance-amendment"));
+
+      await contract.grantLawyerRole(lawyer1.address);
+      await contract.connect(lawyer1).submitRegistration(
+        propertyId,
+        firstHash,
+        "Initial registration",
+        owner1.address,
+        "private-object:acceptance-revision-0",
+      );
+      await expect(contract.approvePending(0))
+        .to.emit(contract, "PropertyRegistered")
+        .withArgs(propertyId, firstHash, owner1.address, lawyer1.address);
+      expect(await contract.currentOwner(propertyId)).to.equal(owner1.address);
+
+      await contract.connect(lawyer1).submitAmendment(
+        propertyId,
+        amendedHash,
+        "Boundary correction",
+        "private-object:acceptance-revision-1",
+      );
+      await expect(contract.approvePending(1))
+        .to.emit(contract, "PropertyAmended")
+        .withArgs(propertyId, amendedHash, 1, lawyer1.address);
+      await expect(contract.transferOwnership(propertyId, owner2.address))
+        .to.emit(contract, "OwnershipTransferred")
+        .withArgs(propertyId, owner1.address, owner2.address);
+
+      const revisions = await contract.getHistory(propertyId);
+      expect(revisions).to.have.length(2);
+      expect(revisions[0].docHash).to.equal(firstHash);
+      expect(revisions[0].recordedOwner).to.equal(owner1.address);
+      expect(revisions[0].submitter).to.equal(lawyer1.address);
+      expect(revisions[1].docHash).to.equal(amendedHash);
+      expect(revisions[1].recordedOwner).to.equal(owner1.address);
+      expect(revisions[1].submitter).to.equal(lawyer1.address);
+      expect(await contract.currentOwner(propertyId)).to.equal(owner2.address);
+      const oldVerification = await contract.verify(propertyId, firstHash);
+      const currentVerification = await contract.verify(propertyId, amendedHash);
+      expect(oldVerification.exists).to.equal(true);
+      expect(oldVerification.isCurrent).to.equal(false);
+      expect(oldVerification.revisionIndex).to.equal(0n);
+      expect(currentVerification.exists).to.equal(true);
+      expect(currentVerification.isCurrent).to.equal(true);
+      expect(currentVerification.revisionIndex).to.equal(1n);
+
+      const transfers = await contract.queryFilter(
+        contract.filters.OwnershipTransferred(propertyId),
+      );
+      expect(transfers).to.have.length(1);
+      expect(transfers[0].args.from).to.equal(owner1.address);
+      expect(transfers[0].args.to).to.equal(owner2.address);
+      await expect(contract.connect(stranger).transferOwnership(propertyId, owner1.address))
+        .to.be.revertedWith("not super admin");
+      expect(await contract.superAdmin()).to.equal(admin.address);
+    });
+  });
+
   describe("lawyer role", () => {
     it("admin can grant lawyer role and emit event", async () => {
       const { contract, lawyer1 } = await deploy();

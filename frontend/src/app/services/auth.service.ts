@@ -1,5 +1,6 @@
-import { Injectable, computed, signal } from '@angular/core';
-import { BrowserProvider, Contract, ethers, isAddress, keccak256 } from 'ethers';
+import { Injectable, computed, inject, signal } from '@angular/core';
+import { Router } from '@angular/router';
+import { BrowserProvider, ethers, isAddress, keccak256 } from 'ethers';
 import contractMeta from '../../assets/PropertyProof.json';
 import { environment } from '../../environments/environment';
 
@@ -9,11 +10,18 @@ const STORAGE_KEY = 'propertyproof.accounts';
 const BACKEND_URL = environment.backendUrl;
 
 export type Role = 'admin' | 'lawyer' | 'lawyer-pending' | 'citizen';
+type BackendRole = 'admin' | 'lawyer' | 'pending-lawyer' | 'citizen';
 
 interface StoredAccount {
   email: string;
   address: string;
   encryptedJson: string;
+}
+
+interface BackendSession {
+  address: string;
+  expiresAt: number;
+  role: BackendRole;
 }
 
 export function validateContractNetwork(
@@ -58,31 +66,44 @@ declare global {
   interface Window {
     ethereum?: {
       request(args: { method: string; params?: unknown[] }): Promise<unknown>;
+      on?(event: string, listener: (...args: any[]) => void): void;
     };
+    __propertyProofAuthForTests?: AuthService;
+    __propertyProofAuthDebugForTests?: Array<{ action: string; address?: string | null; signer: boolean }>;
   }
 }
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
+  private router = inject(Router, { optional: true });
   private _email = signal<string | null>(null);
   private _address = signal<string | null>(null);
   private _signer = signal<ethers.AbstractSigner | null>(null);
+  private _sessionAuthenticated = signal(false);
   private _error = signal<string | null>(null);
   private _busy = signal<boolean>(false);
   private _isLawyer = signal<boolean>(false);
   private _isAdmin = signal<boolean>(false);
   private _hasPendingLawyerApp = signal<boolean>(false);
-  private _backendToken: string | null = null;
   private provider: ethers.Provider = new ethers.JsonRpcProvider(RPC_URL);
+  private _initialization: Promise<void> = Promise.resolve();
+  private walletRestoreInFlight: Promise<void> | null = null;
+  private restoreGeneration = 0;
+  private autoRestoreEnabled = true;
 
   readonly email = this._email.asReadonly();
   readonly error = this._error.asReadonly();
   readonly busy = this._busy.asReadonly();
   readonly address = this._address.asReadonly();
-  readonly isLoggedIn = computed(() => this._signer() !== null);
+  readonly isLoggedIn = this._sessionAuthenticated.asReadonly();
+  readonly hasSigner = computed(() => this._signer() !== null);
   readonly isAdmin = this._isAdmin.asReadonly();
   readonly isLawyer = this._isLawyer.asReadonly();
   readonly hasPendingLawyerApp = this._hasPendingLawyerApp.asReadonly();
+
+  get initialization(): Promise<void> {
+    return this._initialization;
+  }
 
   readonly role = computed<Role>(() => {
     if (!this.isLoggedIn()) return 'citizen';
@@ -92,11 +113,150 @@ export class AuthService {
     return 'citizen';
   });
 
+  constructor() {
+    if (typeof window !== 'undefined' && !environment.production) {
+      window.__propertyProofAuthForTests = this;
+      window.__propertyProofAuthDebugForTests = [];
+    }
+    const ethereum = typeof window !== 'undefined' ? window.ethereum : undefined;
+    this._initialization = this.scheduleSessionRestore();
+    if (ethereum?.on) {
+      ethereum.on('accountsChanged', (accounts: unknown) => {
+        if (!Array.isArray(accounts) || accounts.length === 0) {
+          this.logout();
+          return;
+        }
+        void this.scheduleSessionRestore();
+      });
+      ethereum.on('disconnect', () => this.logout());
+      ethereum.on('chainChanged', () => {
+        this._signer.set(null);
+        void this.scheduleSessionRestore();
+      });
+    }
+  }
+
+  private scheduleSessionRestore(): Promise<void> {
+    this.restoreGeneration += 1;
+    this.autoRestoreEnabled = true;
+    this._error.set(null);
+    if (this.walletRestoreInFlight) return this.walletRestoreInFlight;
+
+    const restore = this.drainSessionRestoreQueue();
+    this.walletRestoreInFlight = restore;
+    this._initialization = restore;
+    void restore.finally(() => {
+      if (this.walletRestoreInFlight === restore) this.walletRestoreInFlight = null;
+    });
+    return restore;
+  }
+
+  private async drainSessionRestoreQueue(): Promise<void> {
+    let completedGeneration = -1;
+    while (completedGeneration !== this.restoreGeneration) {
+      const generation = this.restoreGeneration;
+      completedGeneration = generation;
+      if (this.autoRestoreEnabled) await this.restoreSession(generation);
+    }
+  }
+
+  private async restoreSession(generation: number): Promise<void> {
+    let session: BackendSession | null;
+    try {
+      session = await this.probeBackendSession();
+    } catch (error) {
+      if (this.isCurrentRestore(generation)) {
+        this._error.set(this.errorMessage(error, 'Could not restore the server session.'));
+      }
+      return;
+    }
+    if (!this.isCurrentRestore(generation)) return;
+
+    const ethereum = typeof window !== 'undefined' ? window.ethereum : undefined;
+    if (!ethereum) {
+      if (session) {
+        const existingSigner = this._signer();
+        if (existingSigner) {
+          try {
+            const signerAddress = (await existingSigner.getAddress()).toLowerCase();
+            if (signerAddress === session.address.toLowerCase()) {
+              this.acceptSession(session, existingSigner, null);
+              return;
+            }
+          } catch {}
+        }
+        this.acceptSession(session, null, null);
+      }
+      return;
+    }
+
+    const browserProvider = new BrowserProvider(ethereum as any);
+    let accounts: unknown;
+    try {
+      accounts = await browserProvider.send('eth_accounts', []);
+    } catch (error) {
+      if (this.isCurrentRestore(generation)) {
+        if (session) this.acceptSession(session, this._signer(), null);
+        this._error.set(this.errorMessage(error, 'Wallet is unavailable; restored access is read-only.'));
+      }
+      return;
+    }
+    if (!this.isCurrentRestore(generation)) return;
+    const walletAddress = Array.isArray(accounts) && accounts.length > 0
+      && typeof accounts[0] === 'string' && isAddress(accounts[0])
+      ? ethers.getAddress(accounts[0]).toLowerCase()
+      : null;
+    if (!walletAddress) {
+      if (session) this.acceptSession(session, this._signer(), null);
+      return;
+    }
+
+    if (session && session.address.toLowerCase() !== walletAddress) {
+      await this.revokeCookieSession();
+      if (!this.isCurrentRestore(generation)) return;
+      session = null;
+    }
+
+    let signer: ethers.AbstractSigner;
+    try {
+      signer = await browserProvider.getSigner(walletAddress);
+      await this.validateContractProvider(browserProvider);
+    } catch (error) {
+      if (this.isCurrentRestore(generation)) {
+        if (session) this.acceptSession(session, null, null);
+        this._error.set(this.errorMessage(error, 'Wallet is locked or on an unsupported network.'));
+      }
+      return;
+    }
+    if (!this.isCurrentRestore(generation)) return;
+
+    if (session) {
+      this.provider = browserProvider;
+      this.acceptSession(
+        session,
+        signer instanceof ethers.NonceManager
+          ? signer
+          : new ethers.NonceManager(signer as ethers.Signer),
+        walletAddress,
+      );
+      return;
+    }
+
+    try {
+      await this.authenticateWallet(signer, walletAddress, browserProvider, walletAddress, generation);
+    } catch (error) {
+      if (this.isCurrentRestore(generation)) {
+        this.clearLocalSession();
+        this._error.set(this.errorMessage(error, 'Wallet authentication could not be restored.'));
+      }
+    }
+  }
+
   clearError(): void {
     this._error.set(null);
   }
 
-  async ensureNetwork(): Promise<void> {
+  private async validateContractProvider(provider: ethers.Provider): Promise<void> {
     if (environment.production) {
       if (!RPC_URL.startsWith('https://') || RPC_URL.includes('example.invalid')) {
         throw new Error('Production RPC configuration is missing or insecure.');
@@ -105,9 +265,9 @@ export class AuthService {
         throw new Error('Production API configuration is missing or insecure.');
       }
     }
-    const network = await this.provider.getNetwork();
+    const network = await provider.getNetwork();
     const address = (contractMeta as any).address as string;
-    const code = await this.provider.getCode(address);
+    const code = await provider.getCode(address);
     validateContractIdentity(
       network.chainId,
       code,
@@ -115,6 +275,10 @@ export class AuthService {
       (contractMeta as any).expectedAddress as string,
       (contractMeta as any).runtimeBytecodeHash as string,
     );
+  }
+
+  async ensureNetwork(): Promise<void> {
+    await this.validateContractProvider(this.provider);
   }
 
   async connectExternalWallet(): Promise<void> {
@@ -126,15 +290,10 @@ export class AuthService {
       }
       const browserProvider = new BrowserProvider(window.ethereum as any);
       await browserProvider.send('eth_requestAccounts', []);
-      const signer = await browserProvider.getSigner();
-      const address = await signer.getAddress();
-      this.provider = browserProvider;
-      await this.ensureNetwork();
-      this._signer.set(signer);
-      this._address.set(address);
-      this._email.set(address);
-      await this.refreshRole();
-      await this.authenticateBackend();
+      await this.scheduleSessionRestore();
+      if (!this.isLoggedIn()) {
+        throw new Error(this._error() ?? 'Wallet session could not be restored.');
+      }
     } finally {
       this._busy.set(false);
     }
@@ -166,12 +325,8 @@ export class AuthService {
       const encryptedJson = await wallet.encrypt(password);
       accounts.push({ email, address: wallet.address, encryptedJson });
       localStorage.setItem(STORAGE_KEY, JSON.stringify(accounts));
-
-      this._signer.set(wallet);
-      this._address.set(wallet.address);
-      this._email.set(email);
-      await this.refreshRole();
-      await this.authenticateBackend();
+      const generation = await this.startExplicitAuthentication();
+      await this.authenticateWallet(wallet, wallet.address, this.provider, email, generation);
     } finally {
       this._busy.set(false);
     }
@@ -190,11 +345,8 @@ export class AuthService {
       await this.ensureNetwork();
       const decrypted = await ethers.Wallet.fromEncryptedJson(account.encryptedJson, password);
       const wallet = new ethers.Wallet(decrypted.privateKey, this.provider);
-      this._signer.set(wallet);
-      this._address.set(wallet.address);
-      this._email.set(email);
-      await this.refreshRole();
-      await this.authenticateBackend();
+      const generation = await this.startExplicitAuthentication();
+      await this.authenticateWallet(wallet, wallet.address, this.provider, email, generation);
     } catch (e: any) {
       if (e?.message?.includes('invalid password')) {
         throw new Error('Incorrect password.');
@@ -206,28 +358,16 @@ export class AuthService {
   }
 
   logout(): void {
-    const backendToken = this._backendToken;
-    this._backendToken = null;
-    if (backendToken) {
-      void fetch(`${BACKEND_URL}/api/auth/logout`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${backendToken}` },
-      }).catch(() => undefined);
-    }
-
-    this._signer.set(null);
-    this._address.set(null);
-    this._email.set(null);
+    this.restoreGeneration += 1;
+    this.autoRestoreEnabled = false;
+    this.clearLocalSession();
     this._error.set(null);
-    this._isLawyer.set(false);
-    this._isAdmin.set(false);
-    this._hasPendingLawyerApp.set(false);
-    this._backendToken = null;
+    void this.revokeCookieSession();
   }
 
   getSigner(): ethers.AbstractSigner {
     const signer = this._signer();
-    if (!signer) throw new Error('Not logged in.');
+    if (!signer) throw new Error('Unlock or connect your wallet to sign transactions.');
     return signer;
   }
 
@@ -235,77 +375,194 @@ export class AuthService {
     return this.provider;
   }
 
-  getBackendToken(): string {
-    if (!this._backendToken) throw new Error('Authenticate the wallet with the backend first.');
-    return this._backendToken;
+  async authenticatedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    const response = await fetch(input, { ...init, credentials: 'include' });
+    if (response.status === 401) {
+      this.restoreGeneration += 1;
+      this.autoRestoreEnabled = false;
+      this.clearLocalSession();
+      this._error.set('Your session expired or was revoked. Sign in again.');
+      void this.router?.navigateByUrl('/login');
+    }
+    return response;
   }
 
-  async authenticateBackend(): Promise<void> {
-    const signer = this.getSigner();
-    const address = this._address();
-    if (!address) throw new Error('Wallet address unavailable.');
-
+  private async authenticateWallet(
+    signer: ethers.AbstractSigner,
+    address: string,
+    provider: ethers.Provider,
+    email: string,
+    generation: number,
+  ): Promise<void> {
+    await this.validateContractProvider(provider);
+    const signingSession = signer instanceof ethers.NonceManager
+      ? signer
+      : new ethers.NonceManager(signer as ethers.Signer);
+    const normalizedAddress = ethers.getAddress(address).toLowerCase();
     const challengeResponse = await fetch(`${BACKEND_URL}/api/auth/challenge`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address }),
+      body: JSON.stringify({ address: normalizedAddress }),
     });
     if (!challengeResponse.ok) throw new Error('Failed to create wallet authentication challenge.');
-    const challenge = await challengeResponse.json();
-    const signature = await signer.signMessage(challenge.message);
-
+    const challenge = await challengeResponse.json() as { message?: unknown };
+    if (typeof challenge.message !== 'string' || !challenge.message) {
+      throw new Error('Backend authentication challenge was invalid.');
+    }
+    const signature = await signingSession.signMessage(challenge.message);
     const verifyResponse = await fetch(`${BACKEND_URL}/api/auth/verify`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ address, signature }),
+      body: JSON.stringify({ address: normalizedAddress, signature }),
     });
     if (!verifyResponse.ok) throw new Error('Wallet authentication failed.');
-    const verified = await verifyResponse.json();
-    this._backendToken = verified.token;
+    if (!this.isCurrentRestore(generation)) {
+      await this.revokeCookieSession();
+      return;
+    }
+    const session = await this.probeBackendSession();
+    if (!session || session.address.toLowerCase() !== normalizedAddress) {
+      throw new Error('Backend session address did not match the signing wallet.');
+    }
+    if (!this.isCurrentRestore(generation)) {
+      await this.revokeCookieSession();
+      return;
+    }
+    this.provider = provider;
+    this.acceptSession(session, signingSession, email);
   }
 
   async refreshRole(): Promise<void> {
     const address = this._address();
     if (!address) {
-      this._isLawyer.set(false);
-      this._isAdmin.set(false);
-      this._hasPendingLawyerApp.set(false);
       return;
     }
-
-    await this.ensureNetwork();
-    const contract = new Contract(
-      (contractMeta as any).address,
-      (contractMeta as any).abi,
-      this.provider,
-    );
-    this._isAdmin.set(
-      String(await contract['superAdmin']()).toLowerCase() === address.toLowerCase(),
-    );
-    this._isLawyer.set(Boolean(await contract['isLawyer'](address)));
-
-    if (!this._backendToken) {
-      this._hasPendingLawyerApp.set(false);
-      return;
+    const session = await this.probeBackendSession();
+    if (!session || session.address.toLowerCase() !== address.toLowerCase()) {
+      this.invalidateSession();
+      throw new Error('Session expired or no longer matches the active wallet.');
     }
-    try {
-      const response = await fetch(
-        `${BACKEND_URL}/api/lawyer-applications/by-wallet/${address}`,
-        { headers: { Authorization: `Bearer ${this._backendToken}` } },
-      );
-      if (response.ok) {
-        const applications: { status: string }[] = await response.json();
-        this._hasPendingLawyerApp.set(applications.some((app) => app.status === 'pending'));
-      }
-    } catch {
-      this._hasPendingLawyerApp.set(false);
+    this.applyServerRole(session.role);
+  }
+
+  private async probeBackendSession(): Promise<BackendSession | null> {
+    const response = await fetch(`${BACKEND_URL}/api/auth/session`, {
+      credentials: 'include',
+    });
+    if (response.status === 401) return null;
+    if (!response.ok) throw new Error(`Session lookup failed (${response.status}).`);
+    const value = await response.json() as Partial<BackendSession>;
+    if (
+      typeof value.address !== 'string'
+      || !isAddress(value.address)
+      || !Number.isSafeInteger(value.expiresAt)
+      || Number(value.expiresAt) <= Date.now()
+      || !['admin', 'lawyer', 'pending-lawyer', 'citizen'].includes(String(value.role))
+    ) {
+      throw new Error('Backend returned an invalid session.');
     }
+    return {
+      address: ethers.getAddress(value.address).toLowerCase(),
+      expiresAt: Number(value.expiresAt),
+      role: value.role as BackendRole,
+    };
+  }
+
+  private acceptSession(
+    session: BackendSession,
+    signer: ethers.AbstractSigner | null,
+    email: string | null,
+  ): void {
+    this._sessionAuthenticated.set(true);
+    this._address.set(session.address);
+    this._email.set(email ?? session.address);
+    this._signer.set(signer);
+    if (typeof window !== 'undefined') {
+      window.__propertyProofAuthDebugForTests?.push({
+        action: 'accept',
+        address: session.address,
+        signer: signer !== null,
+      });
+    }
+    this.applyServerRole(session.role);
+  }
+
+  private applyServerRole(role: BackendRole): void {
+    this._isAdmin.set(role === 'admin');
+    this._isLawyer.set(role === 'lawyer');
+    this._hasPendingLawyerApp.set(role === 'pending-lawyer');
+  }
+
+  private clearLocalSession(): void {
+    this._sessionAuthenticated.set(false);
+    this._signer.set(null);
+    this._address.set(null);
+    this._email.set(null);
+    if (typeof window !== 'undefined') {
+      window.__propertyProofAuthDebugForTests?.push({
+        action: 'clear',
+        address: null,
+        signer: false,
+      });
+    }
+    this._isLawyer.set(false);
+    this._isAdmin.set(false);
+    this._hasPendingLawyerApp.set(false);
+  }
+
+  private invalidateSession(): void {
+    this.restoreGeneration += 1;
+    this.autoRestoreEnabled = false;
+    this.clearLocalSession();
+  }
+
+  private async startExplicitAuthentication(): Promise<number> {
+    this.restoreGeneration += 1;
+    this.autoRestoreEnabled = false;
+    this.clearLocalSession();
+    this._error.set(null);
+    await this.revokeCookieSession();
+    return this.restoreGeneration;
+  }
+
+  private isCurrentRestore(generation: number): boolean {
+    return this.restoreGeneration === generation;
+  }
+
+  private async revokeCookieSession(): Promise<void> {
+    await fetch(`${BACKEND_URL}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => undefined);
+  }
+
+  private errorMessage(error: unknown, fallback: string): string {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 4001) {
+      return 'Wallet signature or connection request was rejected.';
+    }
+    if (error instanceof Error && error.message) return error.message;
+    return fallback;
   }
 
   private loadAccounts(): StoredAccount[] {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? (JSON.parse(raw) as StoredAccount[]) : [];
+      if (!raw) return [];
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((account): account is StoredAccount =>
+        typeof account === 'object'
+        && account !== null
+        && 'email' in account
+        && typeof account.email === 'string'
+        && 'address' in account
+        && typeof account.address === 'string'
+        && isAddress(account.address)
+        && 'encryptedJson' in account
+        && typeof account.encryptedJson === 'string',
+      );
     } catch {
       return [];
     }

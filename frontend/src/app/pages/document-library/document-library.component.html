@@ -1,0 +1,179 @@
+<section class="library-page">
+  <header class="page-heading">
+    <div>
+      <h1>Document library</h1>
+      <p>Private PDFs, lifecycle history, byte integrity, and property-contract verification.</p>
+    </div>
+    @if (isAdministrator) {
+      <button type="button" class="secondary" [disabled]="reconciling()" (click)="reconcileStorage()">
+        {{ reconciling() ? 'Reconciling…' : 'Reconcile Object Store' }}
+      </button>
+    }
+  </header>
+
+  <p class="integrity-note">
+    Upload confirms a private Object Store round-trip and SHA-256 match. On-chain status is checked
+    separately and is never inferred from the stored hash.
+  </p>
+
+  @if (error()) {
+    <p class="message error" role="alert">{{ error() }}</p>
+  }
+  @if (message()) {
+    <p class="message success" role="status">{{ message() }}</p>
+  }
+  @if (reconciliation(); as report) {
+    <section class="panel reconciliation">
+      <h2>Storage reconciliation results</h2>
+      <p>
+        Recovered uploads: {{ report.pendingUploadsRecovered }} · Missing objects:
+        {{ report.missingObjects }} · Integrity failures: {{ report.integrityFailures }}
+      </p>
+      <p>
+        Orphans queued: {{ report.orphanObjectsQueued }} · Objects removed:
+        {{ report.objectsDeleted }} · Cleanup retries: {{ report.cleanupRetries }}
+      </p>
+    </section>
+  }
+
+  <section class="panel upload-panel">
+    <h2>Upload a PDF</h2>
+    <div class="upload-grid">
+      <label>
+        PDF file
+        <input type="file" accept="application/pdf,.pdf" [disabled]="uploading()" (change)="selectFile($event)" />
+      </label>
+      <label>
+        Category
+        <select [(ngModel)]="category" [disabled]="uploading()">
+          @for (item of categories; track item) {
+            <option [value]="item">{{ item.replace('_', ' ') }}</option>
+          }
+        </select>
+      </label>
+      <label>
+        Property ID (optional)
+        <input [(ngModel)]="uploadPropertyId" maxlength="255" [disabled]="uploading()" />
+      </label>
+      <label>
+        Application ID (optional)
+        <input [(ngModel)]="uploadApplicationId" maxlength="255" [disabled]="uploading()" />
+      </label>
+    </div>
+    @if (selectedFile(); as file) {
+      <p class="muted">Selected: {{ file.name }} · {{ formatBytes(file.size) }}</p>
+    }
+    <button type="button" [disabled]="uploading() || !selectedFile()" (click)="upload()">
+      {{ uploading() ? 'Verifying private storage…' : 'Upload and verify' }}
+    </button>
+  </section>
+
+  <section class="panel filters">
+    <h2>Find documents</h2>
+    <div class="filter-grid">
+      <label>
+        Search
+        <input [(ngModel)]="search" maxlength="200" placeholder="Name, property, or application" />
+      </label>
+      <label>
+        Property
+        <input [(ngModel)]="propertyFilter" maxlength="255" />
+      </label>
+      <label>
+        Application
+        <input [(ngModel)]="applicationFilter" maxlength="255" />
+      </label>
+      <label>
+        Category
+        <select [(ngModel)]="categoryFilter">
+          <option value="">All categories</option>
+          @for (item of categories; track item) {
+            <option [value]="item">{{ item.replace('_', ' ') }}</option>
+          }
+        </select>
+      </label>
+      <label>
+        Status
+        <select [(ngModel)]="status">
+          @if (isAdministrator) {
+            @for (item of lifecycleStatuses; track item) {
+              <option [value]="item">{{ item.replace('_', ' ') }}</option>
+            }
+          } @else {
+            <option value="active">Active</option>
+            <option value="archived">Archived</option>
+          }
+        </select>
+      </label>
+      @if (isAdministrator) {
+        <label>
+          Uploader wallet
+          <input [(ngModel)]="uploaderWallet" maxlength="42" />
+        </label>
+      }
+    </div>
+    <button type="button" class="secondary" [disabled]="loading()" (click)="applyFilters()">Apply filters</button>
+  </section>
+
+  @if (loading()) {
+    <p class="muted" role="status">Loading authorized documents…</p>
+  } @else if (documents().length === 0) {
+    <section class="panel empty">No documents match these filters.</section>
+  } @else {
+    <section class="document-list" aria-label="Authorized documents">
+      @for (document of documents(); track document.id) {
+        <article class="panel document-card">
+          <div class="document-heading">
+            <div>
+              <h2>{{ document.originalName }}</h2>
+              <p class="muted">{{ document.category.replace('_', ' ') }} · {{ document.lifecycleStatus.replace('_', ' ') }}</p>
+            </div>
+            <span class="badge">{{ document.lifecycleStatus }}</span>
+          </div>
+          <dl>
+            <dt>Property</dt><dd>{{ document.propertyId || 'Not associated' }}</dd>
+            <dt>Application</dt><dd>{{ document.applicationId || 'Not associated' }}</dd>
+            <dt>Size / uploaded</dt><dd>{{ formatBytes(document.sizeBytes) }} · {{ formatDate(document.uploadedAt) }}</dd>
+            <dt>SHA-256</dt><dd><code>{{ document.contentHash }}</code></dd>
+          </dl>
+          <div class="actions">
+            <button type="button" (click)="preview(document)">Preview</button>
+            <button type="button" class="secondary" (click)="download(document)">Download</button>
+            <button type="button" class="secondary" (click)="verify(document)">Verify integrity</button>
+            <button type="button" class="secondary" (click)="showHistory(document)">Lifecycle history</button>
+            @if (canArchive(document) && document.lifecycleStatus === 'active') {
+              <button type="button" class="danger" (click)="archive(document)">Archive</button>
+            }
+          </div>
+          @if (integrity()[document.id]; as result) {
+            <div class="integrity-result">
+              <strong>Stored bytes:</strong> {{ result.byteIntegrity }} ·
+              <strong>Property contract:</strong> {{ result.blockchainVerification.status }}
+              @if (result.blockchainVerification.revisionIndex !== null) {
+                · revision {{ result.blockchainVerification.revisionIndex }}
+              }
+            </div>
+          }
+          @if (historyErrors()[document.id]) {
+            <p class="message error">{{ historyErrors()[document.id] }}</p>
+          }
+          @if (histories()[document.id]; as events) {
+            <ol class="history">
+              @for (event of events; track event.occurredAt + event.action) {
+                <li>
+                  {{ event.action.replace('_', ' ') }} · {{ event.newStatus || '—' }} ·
+                  {{ formatDate(event.occurredAt) }}
+                </li>
+              }
+            </ol>
+          }
+        </article>
+      }
+    </section>
+    <nav class="pagination" aria-label="Document pages">
+      <button type="button" class="secondary" [disabled]="offset() === 0 || loading()" (click)="previousPage()">Previous</button>
+      <span>{{ offset() + 1 }}–{{ pageEnd() }} of {{ total() }}</span>
+      <button type="button" class="secondary" [disabled]="offset() + limit >= total() || loading()" (click)="nextPage()">Next</button>
+    </nav>
+  }
+</section>

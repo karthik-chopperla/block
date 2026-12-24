@@ -4,21 +4,25 @@
   "private": true,
   "description": "File storage + lawyer-application registry for PropertyProof",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/copy-runtime-files.js",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "dev": "ts-node --watch server.ts",
-    "test": "node --test --test-force-exit -r ts-node/register test/*.test.ts",
+    "test": "node --test --test-concurrency=1 --test-force-exit -r ts-node/register test/*.test.ts",
+    "test:postgres": "node scripts/run-postgres-integration-tests.js",
+    "test:object-store": "node scripts/run-object-store-integration-tests.js",
     "migrate": "ts-node scripts/migrate_json.ts",
     "inventory-documents": "ts-node scripts/inventory_documents.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0",
     "cors": "^2.8.5",
     "ethers": "^6.17.0",
     "express": "^4.19.2",
     "express-rate-limit": "^8.7.6",
     "helmet": "^8.3.1",
     "multer": "^2.5.0",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.16.3",
     "zod": "^4.6.7"
   },
