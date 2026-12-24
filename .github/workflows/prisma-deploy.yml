@@ -1,7 +1,6 @@
 name: prisma-deploy
 
 on:
-  push:
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +14,8 @@ permissions:
 
 jobs:
   deploy:
-    if: github.ref_type == 'branch'
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'main'
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

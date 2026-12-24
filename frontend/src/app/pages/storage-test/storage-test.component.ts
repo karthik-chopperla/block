@@ -1,5 +1,5 @@
-import { Component, inject, signal } from '@angular/core';
-import { FileService, UploadResult } from '../../services/file.service';
+import { Component, OnInit, inject, signal } from '@angular/core';
+import { DocumentSummary, FileService, UploadResult } from '../../services/file.service';
 
 @Component({
   selector: 'app-storage-test',
@@ -7,7 +7,7 @@ import { FileService, UploadResult } from '../../services/file.service';
   templateUrl: './storage-test.component.html',
   styleUrl: './storage-test.component.scss',
 })
-export class StorageTestComponent {
+export class StorageTestComponent implements OnInit {
   private fileService = inject(FileService);
   private readonly testDocumentIdsKey = 'propertyproof.storage-test.documentIds';
 
@@ -20,9 +20,40 @@ export class StorageTestComponent {
   viewing = signal(false);
   existingDocumentId = signal('');
   testDocumentIds = signal<string[]>([]);
+  serverDocuments = signal<DocumentSummary[]>([]);
+  libraryBusy = signal(false);
+  libraryError = signal('');
 
   constructor() {
     this.testDocumentIds.set(this.readTestDocumentIds());
+  }
+
+  async ngOnInit(): Promise<void> {
+    await this.loadDocumentLibrary();
+  }
+
+  async loadDocumentLibrary(): Promise<void> {
+    this.libraryBusy.set(true);
+    this.libraryError.set('');
+    try {
+      const result = await this.fileService.listDocuments();
+      this.serverDocuments.set(result.documents);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : '';
+      if (/401|authentication|required/i.test(message)) {
+        this.libraryError.set('Session expired or unauthorized. Sign in again.');
+      } else if (/403|not authorized/i.test(message)) {
+        this.libraryError.set('You are not authorized to view the document library.');
+      } else if (/404/i.test(message)) {
+        this.libraryError.set('Document library endpoint not found.');
+      } else if (/503|unavailable/i.test(message)) {
+        this.libraryError.set('Document library is temporarily unavailable.');
+      } else {
+        this.libraryError.set(message || 'Document library failed.');
+      }
+    } finally {
+      this.libraryBusy.set(false);
+    }
   }
 
   private readTestDocumentIds(): string[] {

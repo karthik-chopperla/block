@@ -8,6 +8,7 @@ describe('StorageTestComponent', () => {
   let uploadSpy: jasmine.Spy;
   let downloadSpy: jasmine.Spy;
   let viewSpy: jasmine.Spy;
+  let listDocumentsSpy: jasmine.Spy;
 
   beforeEach(async () => {
     localStorage.clear();
@@ -17,16 +18,31 @@ describe('StorageTestComponent', () => {
       originalName: 'test.pdf',
       size: 1,
       mimeType: 'application/pdf',
-      hash: '0xtest',
+      hash: `0x${'0'.repeat(64)}`,
+      localIntegrity: 'verified',
+      blockchainVerification: 'not_checked',
+      category: 'other',
+      lifecycleStatus: 'active',
       url: '/api/documents/document-test-id',
     } satisfies UploadResult);
     downloadSpy = jasmine.createSpy('download').and.resolveTo();
     viewSpy = jasmine.createSpy('view').and.resolveTo();
+    listDocumentsSpy = jasmine.createSpy('listDocuments').and.resolveTo({
+      documents: [],
+      total: 0,
+      limit: 20,
+      offset: 0,
+    });
     await TestBed.configureTestingModule({
       imports: [StorageTestComponent],
       providers: [{
         provide: FileService,
-        useValue: { upload: uploadSpy, download: downloadSpy, view: viewSpy },
+        useValue: {
+          upload: uploadSpy,
+          download: downloadSpy,
+          view: viewSpy,
+          listDocuments: listDocumentsSpy,
+        },
       }],
     }).compileComponents();
     fixture = TestBed.createComponent(StorageTestComponent);
@@ -55,7 +71,7 @@ describe('StorageTestComponent', () => {
 
     expect(uploadSpy).toHaveBeenCalledWith(file);
     expect(component.documentId()).toBe('document-test-id');
-    expect(component.contentHash()).toBe('0xtest');
+    expect(component.contentHash()).toBe(`0x${'0'.repeat(64)}`);
     expect(component.existingDocumentId()).toBe('document-test-id');
     expect(JSON.parse(localStorage.getItem('propertyproof.storage-test.documentIds') ?? '[]'))
       .toContain('document-test-id');

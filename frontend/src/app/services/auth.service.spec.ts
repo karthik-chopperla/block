@@ -1,5 +1,11 @@
 import { keccak256 } from 'ethers';
-import { validateContractIdentity, validateContractNetwork } from './auth.service';
+import { Router } from '@angular/router';
+import { TestBed } from '@angular/core/testing';
+import {
+  AuthService,
+  validateContractIdentity,
+  validateContractNetwork,
+} from './auth.service';
 
 describe('AuthService network security', () => {
   it('rejects an unsupported chain', () => {
@@ -49,5 +55,105 @@ describe('AuthService network security', () => {
         keccak256('0x9999'),
       ),
     ).toThrowError(/runtime bytecode/);
+  });
+});
+
+describe('AuthService cookie session restoration', () => {
+  let originalFetch: typeof fetch;
+  let originalEthereum: Window['ethereum'];
+  const routerStub = { navigateByUrl: jasmine.createSpy('navigateByUrl') };
+
+  beforeEach(() => {
+    originalFetch = window.fetch;
+    originalEthereum = window.ethereum;
+    window.ethereum = undefined;
+  });
+
+  afterEach(() => {
+    window.fetch = originalFetch;
+    window.ethereum = originalEthereum;
+    TestBed.resetTestingModule();
+  });
+
+  function sessionResponse(role: string, address = '0x0000000000000000000000000000000000000042') {
+    return new Response(JSON.stringify({
+      address,
+      expiresAt: Date.now() + 60_000,
+      role,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  it('restores server identity and pending-lawyer role without persisting an API token', async () => {
+    const fetchSpy = jasmine.createSpy('fetch').and.resolveTo(sessionResponse('pending-lawyer'));
+    window.fetch = fetchSpy as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [AuthService, { provide: Router, useValue: routerStub }],
+    }).compileComponents();
+    const auth = TestBed.inject(AuthService);
+
+    await auth.initialization;
+
+    expect(auth.isLoggedIn()).toBeTrue();
+    expect(auth.address()).toBe('0x0000000000000000000000000000000000000042');
+    expect(auth.role()).toBe('lawyer-pending');
+    expect(auth.hasSigner()).toBeFalse();
+    const [url, init] = fetchSpy.calls.mostRecent().args as [string, RequestInit];
+    expect(url.endsWith('/api/auth/session')).toBeTrue();
+    expect(init.credentials).toBe('include');
+    expect(new Headers(init.headers).get('Authorization')).toBeNull();
+    expect(localStorage.getItem('propertyproof.backend-token')).toBeNull();
+  });
+
+  it('rejects expired or revoked sessions and clears identity after an API 401', async () => {
+    const fetchSpy = jasmine.createSpy('fetch')
+      .and.resolveTo(new Response(JSON.stringify({ error: 'authentication required' }), { status: 401 }));
+    window.fetch = fetchSpy as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [AuthService, { provide: Router, useValue: routerStub }],
+    }).compileComponents();
+    const auth = TestBed.inject(AuthService);
+
+    await auth.initialization;
+    expect(auth.isLoggedIn()).toBeFalse();
+
+    const response = await auth.authenticatedFetch('/api/protected');
+    expect(response.status).toBe(401);
+    expect(auth.isLoggedIn()).toBeFalse();
+    expect(auth.error()).toContain('expired or was revoked');
+  });
+
+  it('invalidates the prior server identity when the connected wallet changes', async () => {
+    const addressA = '0x0000000000000000000000000000000000000042';
+    const addressB = '0x0000000000000000000000000000000000000043';
+    let activeAddress = addressA;
+    const listeners = new Map<string, (...args: any[]) => void>();
+    window.ethereum = {
+      request: async ({ method }) => {
+        if (method === 'eth_accounts') return [activeAddress];
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getCode') return '0x';
+        throw new Error(`unexpected wallet method ${method}`);
+      },
+      on: (event, listener) => listeners.set(event, listener),
+    };
+    const fetchSpy = jasmine.createSpy('fetch').and.callFake(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/auth/session')) return sessionResponse('citizen', addressA);
+      return new Response(JSON.stringify({ loggedOut: true }), { status: 200 });
+    });
+    window.fetch = fetchSpy as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [AuthService, { provide: Router, useValue: routerStub }],
+    }).compileComponents();
+    const auth = TestBed.inject(AuthService);
+
+    await auth.initialization;
+    expect(auth.isLoggedIn()).toBeTrue();
+
+    activeAddress = addressB;
+    listeners.get('accountsChanged')?.([addressB]);
+    await auth.initialization;
+
+    expect(auth.isLoggedIn()).toBeFalse();
+    expect(fetchSpy.calls.allArgs().some(([input]) => String(input).endsWith('/api/auth/logout'))).toBeTrue();
   });
 });

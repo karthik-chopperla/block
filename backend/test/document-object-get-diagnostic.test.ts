@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.NODE_ENV = 'test';
+delete process.env.DATABASE_URL;
+delete process.env.DATABASE_SSL;
+delete process.env.COMPOSER_DB_URL;
 
 test('GetObject diagnostic includes an explicitly allowed provider code', async () => {
   const { documentObjectGetDiagnostic } = await import('../server');

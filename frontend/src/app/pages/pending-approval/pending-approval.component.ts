@@ -3,6 +3,7 @@ import { UpperCasePipe } from '@angular/common';
 import { Router, RouterLink } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
 import {
+  LawyerApplicationDecision,
   LawyerApplication,
   LawyerApplicationService,
 } from '../../services/lawyer-application.service';
@@ -20,6 +21,8 @@ export class PendingApprovalComponent implements OnInit {
   private router = inject(Router);
 
   app = signal<LawyerApplication | null>(null);
+  history = signal<LawyerApplicationDecision[]>([]);
+  historyError = signal<string | null>(null);
   busy = signal(true);
   error = signal<string | null>(null);
 
@@ -35,6 +38,16 @@ export class PendingApprovalComponent implements OnInit {
         b.submittedAt.localeCompare(a.submittedAt),
       )[0] ?? null;
       this.app.set(latest);
+      if (latest) {
+        try {
+          this.history.set(await this.lawyerApps.history(latest.id));
+          this.historyError.set(null);
+        } catch (e: any) {
+          this.historyError.set(e?.message ?? 'Decision history is unavailable.');
+        }
+      } else {
+        this.history.set([]);
+      }
     } catch (e: any) {
       this.error.set(e?.message ?? 'Failed to load application status.');
     } finally {

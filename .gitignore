@@ -14,3 +14,5 @@ backend/uploads
 backend/data/lawyer-apps.json
 .prisma-composer/
 .alchemy/
+test-results/
+playwright-report/

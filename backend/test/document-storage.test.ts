@@ -1,20 +1,31 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'stream';
+import { PDFDocument } from 'pdf-lib';
 import {
   ComposerS3Binding,
   createS3DocumentObjectStore,
   ObjectCleanupFailure,
   PrivateDocumentObjectStore,
+  StoredDocumentObject,
   uploadAndPersistDocument,
 } from '../document-object-store';
+import {
+  hasValidPdfStructure,
+  isValidPdf,
+  sha256Document,
+  validatePdfUpload,
+  verifyDocumentBytes,
+} from '../document-lifecycle';
 
 function fakeStore() {
   const objects = new Map<string, Buffer>();
   const deleted: string[] = [];
+  const storeObjects = new Map<string, Date>();
   const store: PrivateDocumentObjectStore = {
     async put(key, body) {
       objects.set(key, Buffer.from(body));
+      storeObjects.set(key, new Date());
     },
     async get(key) {
       const body = objects.get(key);
@@ -23,6 +34,13 @@ function fakeStore() {
     async delete(key) {
       deleted.push(key);
       objects.delete(key);
+      storeObjects.delete(key);
+    },
+    async list(prefix) {
+      const entries: StoredDocumentObject[] = [...storeObjects.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, lastModified]) => ({ key, lastModified }));
+      return { objects: entries, continuationToken: null };
     },
   };
   return { store, objects, deleted };
@@ -88,4 +106,88 @@ test('S3 adapter rejects non-HTTPS bindings', () => {
     () => createS3DocumentObjectStore(binding),
     /HTTPS is required for object storage/,
   );
+});
+
+test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated listing', async () => {
+  const commands: Array<{ kind: string; input: Record<string, unknown> }> = [];
+  const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
+  class FakeClient {
+    constructor(_config: unknown) {}
+    async send(command: { kind: string; input: Record<string, unknown> }): Promise<unknown> {
+      commands.push(command);
+      if (command.kind === 'get') return { Body: Readable.from([pdf]) };
+      if (command.kind === 'list') {
+        return {
+          Contents: [{ Key: 'documents/example.pdf', LastModified: new Date('2026-01-01T00:00:00Z') }],
+          IsTruncated: true,
+          NextContinuationToken: 'next-page',
+        };
+      }
+      return {};
+    }
+  }
+  class FakeCommand {
+    constructor(
+      readonly kind: string,
+      readonly input: Record<string, unknown>,
+    ) {}
+  }
+  const binding: ComposerS3Binding = {
+    url: 'https://objects.example.test',
+    bucket: 'private-documents',
+    accessKeyId: 'test-access-key',
+    secretAccessKey: 'test-secret-key',
+  };
+  const store = createS3DocumentObjectStore(binding, {
+    S3Client: FakeClient as never,
+    PutObjectCommand: class extends FakeCommand {
+      constructor(input: Record<string, unknown>) { super('put', input); }
+    } as never,
+    GetObjectCommand: class extends FakeCommand {
+      constructor(input: Record<string, unknown>) { super('get', input); }
+    } as never,
+    DeleteObjectCommand: class extends FakeCommand {
+      constructor(input: Record<string, unknown>) { super('delete', input); }
+    } as never,
+    ListObjectsV2Command: class extends FakeCommand {
+      constructor(input: Record<string, unknown>) { super('list', input); }
+    } as never,
+  });
+
+  await store.put('documents/example.pdf', pdf, 'application/pdf');
+  const fetched = await store.get('documents/example.pdf');
+  assert.ok(fetched);
+  const fetchedChunks: Buffer[] = [];
+  for await (const chunk of fetched) {
+    fetchedChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  assert.deepEqual(Buffer.concat(fetchedChunks), pdf);
+  const page = await store.list('documents/', 'previous-page', 1, 'documents/previous.pdf');
+  assert.equal(page.objects[0].key, 'documents/example.pdf');
+  assert.equal(page.continuationToken, 'next-page');
+  await store.delete('documents/example.pdf');
+
+  assert.deepEqual(commands.map((command) => command.kind), ['put', 'get', 'list', 'delete']);
+  assert.equal(commands[0].input.Bucket, binding.bucket);
+  assert.equal(commands[0].input.ContentType, 'application/pdf');
+  assert.equal(commands[2].input.ContinuationToken, 'previous-page');
+  assert.equal(commands[2].input.StartAfter, 'documents/previous.pdf');
+});
+
+test('PDF validation parses structure and retrieved-byte integrity rejects mismatches', async () => {
+  const document = await PDFDocument.create();
+  document.addPage();
+  const pdf = Buffer.from(await document.save());
+  const hash = sha256Document(pdf);
+  assert.equal(validatePdfUpload(pdf, 'application/pdf'), null);
+  assert.equal(validatePdfUpload(pdf, 'text/plain'), 'invalid_mime');
+  assert.equal(isValidPdf(Buffer.from('%PDF-1.7\nmalformed')), false);
+  assert.equal(verifyDocumentBytes(pdf, hash, pdf.length).valid, true);
+  assert.equal(verifyDocumentBytes(Buffer.concat([pdf, Buffer.from('tampered')]), hash, pdf.length).valid, false);
+  assert.equal(await hasValidPdfStructure(pdf), true);
+
+  const envelopeOnly = Buffer.from('%PDF-1.7\nnot a PDF object structure\n%%EOF\n');
+  assert.equal(validatePdfUpload(envelopeOnly, 'application/pdf'), null);
+  assert.equal(await hasValidPdfStructure(envelopeOnly), false);
+  assert.equal(await hasValidPdfStructure(pdf.subarray(0, pdf.length - 16)), false);
 });

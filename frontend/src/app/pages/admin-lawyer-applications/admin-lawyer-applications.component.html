@@ -19,7 +19,7 @@
         <div class="app-card">
           <div class="app-head">
             <strong>{{ a.fullName }}</strong>
-            <span class="badge" [class.pending]="a.status === 'pending'" [class.approved]="a.status === 'approved'" [class.rejected]="a.status === 'rejected'">
+            <span class="badge" [class.pending]="a.status === 'pending'" [class.approved]="a.status === 'approved'" [class.rejected]="a.status === 'rejected'" [class.revoked]="a.status === 'revoked'">
               {{ a.status | uppercase }}
             </span>
           </div>
@@ -35,14 +35,58 @@
             <div class="app-row"><span>Rejected</span><span>{{ a.rejectReason }}</span></div>
           }
 
+          <button type="button" class="link-button" (click)="toggleHistory(a)">
+            {{ expandedHistoryId() === a.id ? 'Hide decision history' : 'Show decision history' }}
+          </button>
+          @if (expandedHistoryId() === a.id) {
+            @if (historyLoadingId() === a.id) {
+              <div class="status">Loading decision history…</div>
+            }
+            @if (historyErrors()[a.id]) {
+              <div class="status err">{{ historyErrors()[a.id] }}</div>
+            }
+            @if (decisionHistory()[a.id]; as history) {
+              @if (history.length === 0) {
+                <div class="status">No decisions have been recorded.</div>
+              } @else {
+                @for (decision of history; track $index) {
+                  <div class="app-row">
+                    <span>{{ decision.previousStatus }} → {{ decision.newStatus }}</span>
+                    <span>{{ formatDate(decision.occurredAt) }}</span>
+                  </div>
+                  @if (decision.reason) {
+                    <div class="app-row"><span>Reason</span><span>{{ decision.reason }}</span></div>
+                  }
+                }
+              }
+            }
+          }
+
           @if (a.status === 'pending') {
             <div class="actions">
               <button class="approve" (click)="approve(a)" [disabled]="workingId() === a.id">
                 {{ workingId() === a.id ? 'Working…' : 'Approve' }}
               </button>
+              @if (pendingApprovalSyncId() === a.id) {
+                <button class="approve" (click)="syncApproval(a)" [disabled]="workingId() === a.id">
+                  Retry status sync
+                </button>
+              }
               <button class="reject" (click)="reject(a)" [disabled]="workingId() === a.id">
                 Reject
               </button>
+            </div>
+          }
+          @if (a.status === 'approved') {
+            <div class="actions">
+              <button class="reject" (click)="revoke(a)" [disabled]="workingId() === a.id">
+                {{ workingId() === a.id ? 'Working…' : 'Revoke lawyer role' }}
+              </button>
+              @if (pendingRevocationSyncId() === a.id) {
+                <button class="reject" (click)="syncRevocation(a)" [disabled]="workingId() === a.id">
+                  Retry status sync
+                </button>
+              }
             </div>
           }
         </div>

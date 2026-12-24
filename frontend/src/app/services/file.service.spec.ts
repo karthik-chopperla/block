@@ -31,7 +31,10 @@ describe('FileService download URL lifecycle', () => {
         FileService,
         {
           provide: AuthService,
-          useValue: { getBackendToken: () => 'test-token' },
+          useValue: {
+            authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+              window.fetch(input, { ...init, credentials: 'include' }),
+          },
         },
       ],
     }).compileComponents();
@@ -46,5 +49,52 @@ describe('FileService download URL lifecycle', () => {
     jasmine.clock().tick(1_000);
 
     expect(revokeObjectUrl).toHaveBeenCalledOnceWith('blob:test-download');
+  });
+
+  it('rejects incomplete PDFs before making an upload request', async () => {
+    const fetchSpy = jasmine.createSpy('fetch');
+    window.fetch = fetchSpy as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [
+        FileService,
+        {
+          provide: AuthService,
+          useValue: {
+            authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+              window.fetch(input, { ...init, credentials: 'include' }),
+          },
+        },
+      ],
+    }).compileComponents();
+    const service = TestBed.inject(FileService);
+    const file = new File(['%PDF-1.7\nmissing eof'], 'record.pdf', { type: 'application/pdf' });
+
+    await expectAsync(service.upload(file)).toBeRejectedWithError(
+      'The selected file does not have a complete PDF ending.',
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('reports server integrity failures without a success-shaped result', async () => {
+    window.fetch = jasmine.createSpy('fetch').and.resolveTo(new Response(
+      JSON.stringify({ error: 'stored document failed integrity verification' }),
+      { status: 502, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [
+        FileService,
+        {
+          provide: AuthService,
+          useValue: {
+            authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) =>
+              window.fetch(input, { ...init, credentials: 'include' }),
+          },
+        },
+      ],
+    }).compileComponents();
+    const service = TestBed.inject(FileService);
+
+    await expectAsync(service.verifyIntegrity('document-id'))
+      .toBeRejectedWithError('stored document failed integrity verification');
   });
 });

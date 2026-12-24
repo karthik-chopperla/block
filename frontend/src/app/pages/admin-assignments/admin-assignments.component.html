@@ -1,0 +1,183 @@
+<section class="page wide">
+  <h2>Lawyer assignments and reviews</h2>
+  <p class="hint">Only approved lawyers with an active on-chain lawyer role can be assigned. The backend revalidates every change.</p>
+  @if (busy()) { <div class="status">Loading assignment data…</div> }
+  @if (error()) { <div class="status err">{{ error() }}</div> }
+  @if (message()) { <div class="status ok">{{ message() }}</div> }
+
+  @if (options(); as available) {
+    <div class="columns">
+      <section class="panel">
+        <h3>Create assignment</h3>
+        @if (available.lawyers.length === 0) {
+          <div class="status">No approved lawyers with an active contract role are available.</div>
+        } @else {
+          <form (ngSubmit)="create()">
+            <label>
+              Lawyer
+              <select name="lawyerWallet" [(ngModel)]="lawyerWallet" required>
+                <option value="">Select a lawyer</option>
+                @for (lawyer of available.lawyers; track lawyer.walletAddress) {
+                  <option [value]="lawyer.walletAddress">{{ lawyer.fullName }} · {{ lawyer.walletAddress }}</option>
+                }
+              </select>
+            </label>
+            <label>
+              Assignment type
+              <select name="target" [(ngModel)]="target" (ngModelChange)="targetId = ''">
+                <option value="application">Application</option>
+                <option value="property">Property</option>
+              </select>
+            </label>
+            @if (target === 'application') {
+              <label>
+                Pending application
+                <input name="targetId" list="pending-applications" [(ngModel)]="targetId" required>
+                <datalist id="pending-applications">
+                  @for (application of available.pendingApplications; track application.id) {
+                    <option [value]="application.id">{{ application.fullName }} — {{ application.email }}</option>
+                  }
+                </datalist>
+              </label>
+            } @else {
+              <label>
+                Registered property
+                <input name="targetId" list="registered-properties" [(ngModel)]="targetId" required>
+                <datalist id="registered-properties">
+                  @for (property of available.properties; track property.propertyId) {
+                    <option [value]="property.propertyId">{{ property.propertyId }} — {{ property.currentOwner }}</option>
+                  }
+                </datalist>
+              </label>
+            }
+            <button type="submit" [disabled]="working()">{{ working() ? 'Saving…' : 'Create assignment' }}</button>
+          </form>
+        }
+      </section>
+
+      <section class="panel">
+        <h3>Pending lawyer applications</h3>
+        @if (available.pendingApplications.length === 0) {
+          <div class="status">No pending applications.</div>
+        } @else {
+          @for (application of available.pendingApplications; track application.id) {
+            <div class="compact-row">
+              <strong>{{ application.fullName }}</strong>
+              <span>{{ application.email }}</span>
+              <code>{{ application.walletAddress }}</code>
+            </div>
+          }
+        }
+      </section>
+    </div>
+  }
+
+  <h3>Assignments</h3>
+  <label class="filter">Show assignments
+    <select [ngModel]="assignmentStatus()" (ngModelChange)="setAssignmentStatus($event)">
+      <option value="active">Active</option>
+      <option value="revoked">Revoked</option>
+      <option value="all">All</option>
+    </select>
+  </label>
+  @if (!busy() && assignments().length === 0) {
+    <div class="status">No active assignments.</div>
+  }
+  <div class="cards">
+    @for (assignment of assignments(); track assignment.id) {
+      <article class="panel">
+        <div class="compact-row">
+          <strong>{{ assignment.propertyId ? 'Property' : 'Application' }}</strong>
+          <code>{{ assignment.propertyId ?? assignment.applicationId }}</code>
+        </div>
+        <div class="compact-row"><span>Lawyer</span><code>{{ assignment.lawyerWallet }}</code></div>
+        <div class="compact-row"><span>Created</span><span>{{ formatDate(assignment.grantedAt) }}</span></div>
+        <div class="actions">
+          @if (!assignment.revokedAt) {
+            <button type="button" class="secondary" (click)="beginEdit(assignment)">Edit</button>
+            <button type="button" class="danger" [disabled]="working()" (click)="revoke(assignment)">Revoke</button>
+          }
+          <button type="button" class="link-button" (click)="showAssignmentHistory(assignment)">History</button>
+        </div>
+        @if (editingId() === assignment.id) {
+          @if (options(); as available) {
+            <form class="edit-form" (ngSubmit)="saveEdit(assignment)">
+              <label>
+                Lawyer
+                <select name="editLawyerWallet" [(ngModel)]="editLawyerWallet" required>
+                  @for (lawyer of available.lawyers; track lawyer.walletAddress) {
+                    <option [value]="lawyer.walletAddress">{{ lawyer.fullName }}</option>
+                  }
+                </select>
+              </label>
+              <label>
+                Target type
+                <select name="editTarget" [(ngModel)]="editTarget" (ngModelChange)="editTargetId = ''">
+                  <option value="application">Application</option>
+                  <option value="property">Property</option>
+                </select>
+              </label>
+              <label>Target identifier
+                <input name="editTargetId" [(ngModel)]="editTargetId" required>
+              </label>
+              <button type="submit" [disabled]="working()">Save changes</button>
+              <button type="button" class="secondary" (click)="editingId.set(null)">Cancel</button>
+            </form>
+          }
+        }
+        @if (historyAssignmentId() === assignment.id) {
+          @for (event of history(); track $index) {
+            <div class="compact-row">
+              <span>{{ event.action }} by {{ event.actorWallet }}</span>
+              <span>{{ formatDate(event.occurredAt) }}</span>
+            </div>
+            @if (event.reason) { <p>{{ event.reason }}</p> }
+          }
+        }
+      </article>
+    }
+  </div>
+
+  <h3>Lawyer reviews awaiting decision</h3>
+  <label class="decision-note">Decision note
+    <textarea [(ngModel)]="reviewDecisionNote" rows="2" maxlength="2000"></textarea>
+  </label>
+  @if (!busy() && reviews().length === 0) {
+    <div class="status">No submitted reviews are awaiting decision.</div>
+  }
+  <div class="cards">
+    @for (review of reviews(); track review.id) {
+      <article class="panel">
+        <div class="compact-row">
+          <strong>{{ review.recommendation.replace('_', ' ') }}</strong>
+          <span class="badge">{{ review.status }}</span>
+        </div>
+        <div class="compact-row">
+          {{ review.property_id ? 'Property ' + review.property_id : 'Application ' + review.application_id }}
+          · {{ review.lawyer_wallet }}
+        </div>
+        <p>{{ review.content }}</p>
+        @if (review.status === 'submitted' || review.status === 'changes_requested') {
+          <div class="actions">
+            <button type="button" [disabled]="working()" (click)="decide(review, 'accepted')">Accept</button>
+            <button type="button" class="secondary" [disabled]="working()" (click)="decide(review, 'changes_requested')">Request changes</button>
+            <button type="button" class="danger" [disabled]="working()" (click)="decide(review, 'rejected')">Reject</button>
+            <button type="button" class="secondary" [disabled]="working()" (click)="decide(review, 'closed')">Close</button>
+          </div>
+        }
+        <div class="actions">
+          <button type="button" class="link-button" (click)="showReviewHistory(review)">Decision history</button>
+        </div>
+        @if (decisionReviewId() === review.id) {
+          @for (decision of decisionHistory(); track $index) {
+            <div class="compact-row">
+              <span>{{ decision.previousStatus }} → {{ decision.newStatus }}</span>
+              <span>{{ formatDate(decision.occurredAt) }}</span>
+            </div>
+            @if (decision.note) { <p>{{ decision.note }}</p> }
+          }
+        }
+      </article>
+    }
+  </div>
+</section>

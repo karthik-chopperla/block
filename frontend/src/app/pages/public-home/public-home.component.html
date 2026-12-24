@@ -20,6 +20,27 @@
     <div class="search-error">{{ error() }}</div>
   }
 
+  <section class="property-list" aria-label="Registered properties">
+    <h2>Registered properties</h2>
+    @if (propertiesLoading()) {
+      <p>Loading registered properties…</p>
+    } @else if (propertiesError()) {
+      <p class="search-error">{{ propertiesError() }}</p>
+    } @else if (properties().length === 0) {
+      <p>No registered properties are available.</p>
+    } @else {
+      <div class="property-grid">
+        @for (property of properties(); track property.propertyId) {
+          <a class="property-card" [routerLink]="['/property', property.propertyId]">
+            <strong>{{ property.propertyId }}</strong>
+            <code>{{ property.currentOwner }}</code>
+            <span>{{ property.status }}</span>
+          </a>
+        }
+      </div>
+    }
+  </section>
+
   <div class="quick-actions">
     <a routerLink="/verify" class="card">
       <span class="icon">🔍</span>

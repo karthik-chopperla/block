@@ -1,0 +1,107 @@
+<section class="page wide">
+  <a routerLink="/lawyer" class="back-link">← Back to dashboard</a>
+  <h2>Lawyer reviews and recommendations</h2>
+  <p class="hint">Reviews can only be submitted against an active assignment and documents associated with it.</p>
+
+  @if (busy()) {
+    <div class="status">Loading assignments and reviews…</div>
+  }
+  @if (error()) {
+    <div class="status err">{{ error() }}</div>
+  }
+  @if (message()) {
+    <div class="status ok">{{ message() }}</div>
+  }
+
+  @if (!busy() && assignments().length === 0) {
+    <div class="status">There are no active assignments available to review.</div>
+  }
+  @if (assignments().length > 0) {
+    <form class="review-form" (ngSubmit)="submit()">
+      <label>
+        Assignment
+        <select name="assignmentId" [(ngModel)]="assignmentId" required>
+          <option value="">Select an assignment</option>
+          @for (assignment of assignments(); track assignment.id) {
+            <option [value]="assignment.id">
+              {{ assignment.propertyId ? 'Property ' + assignment.propertyId : 'Application ' + assignment.applicationId }}
+            </option>
+          }
+        </select>
+      </label>
+
+      <label>
+        Associated document (optional)
+        <select name="documentId" [(ngModel)]="documentId" [disabled]="!assignmentId">
+          <option value="">General assignment review</option>
+          @for (document of availableDocuments(); track document.id) {
+            <option [value]="document.id">{{ document.originalName }} · {{ document.contentHash.slice(0, 12) }}</option>
+          }
+        </select>
+      </label>
+      @if (documentId) {
+        <button type="button" class="secondary" (click)="preview(documentId)">Preview selected PDF</button>
+      }
+
+      <label>
+        Recommendation
+        <select name="recommendation" [(ngModel)]="recommendation">
+          <option value="approve">Recommend approval</option>
+          <option value="reject">Recommend rejection</option>
+          <option value="request_changes">Request changes</option>
+          <option value="information_only">Information only</option>
+        </select>
+      </label>
+
+      <label>
+        Review details
+        <textarea name="content" [(ngModel)]="content" rows="6" maxlength="10000" required></textarea>
+      </label>
+      <button type="submit" [disabled]="submitting() || busy()">
+        {{ submitting() ? 'Submitting…' : 'Submit review' }}
+      </button>
+    </form>
+  }
+
+  <h3>Submitted reviews</h3>
+  @if (!busy() && reviews().length === 0) {
+    <div class="status">No reviews have been submitted.</div>
+  }
+  <div class="reviews">
+    @for (review of reviews(); track review.id) {
+      <article class="review-card">
+        <div class="review-head">
+          <strong>{{ review.recommendation.replace('_', ' ') }}</strong>
+          <span class="badge">{{ review.status.replace('_', ' ') }}</span>
+        </div>
+        <div class="meta">
+          {{ review.property_id ? 'Property ' + review.property_id : 'Application ' + review.application_id }}
+          · {{ formatDate(review.submitted_at) }}
+        </div>
+        <p>{{ review.content }}</p>
+        @if (review.document_id) {
+          <button type="button" class="secondary" (click)="preview(review.document_id)">Preview reviewed document</button>
+        }
+        <button type="button" class="link-button" (click)="toggleHistory(review)">
+          {{ expandedReviewId() === review.id ? 'Hide decisions' : 'View decision history' }}
+        </button>
+        @if (expandedReviewId() === review.id) {
+          @if (historyError()) {
+            <div class="status err">{{ historyError() }}</div>
+          }
+          @if (histories()[review.id]; as history) {
+            @if (history.length === 0) {
+              <div class="status">No administrator decision has been recorded.</div>
+            }
+            @for (decision of history; track $index) {
+              <div class="meta">
+                {{ decision.previousStatus }} → {{ decision.newStatus }} · {{ formatDate(decision.occurredAt) }}
+                @if (decision.note) { <span> · {{ decision.note }}</span> }
+              </div>
+            }
+          }
+        }
+      </article>
+    }
+  </div>
+</section>

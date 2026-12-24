@@ -11,6 +11,17 @@ export interface PrivateDocumentObjectStore {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   get(key: string): Promise<Readable | null>;
   delete(key: string): Promise<void>;
+  list(
+    prefix: string,
+    continuationToken?: string,
+    maxKeys?: number,
+    startAfter?: string,
+  ): Promise<{ objects: StoredDocumentObject[]; continuationToken: string | null }>;
+}
+
+export interface StoredDocumentObject {
+  key: string;
+  lastModified: Date | null;
 }
 
 interface S3ClientConfig {
@@ -37,6 +48,13 @@ interface AwsS3Sdk {
   }) => object;
   GetObjectCommand: new (input: { Bucket: string; Key: string }) => object;
   DeleteObjectCommand: new (input: { Bucket: string; Key: string }) => object;
+  ListObjectsV2Command: new (input: {
+    Bucket: string;
+    Prefix: string;
+    ContinuationToken?: string;
+    StartAfter?: string;
+    MaxKeys: number;
+  }) => object;
 }
 
 export class ObjectCleanupFailure extends Error {
@@ -127,6 +145,44 @@ export function createS3DocumentObjectStore(
         Bucket: binding.bucket,
         Key: key,
       }));
+    },
+    async list(prefix, continuationToken, maxKeys = 1000, startAfter) {
+      if (!Number.isInteger(maxKeys) || maxKeys < 1 || maxKeys > 1000) {
+        throw new Error('invalid Object Store list page size');
+      }
+      const output = await client.send(new awsSdk.ListObjectsV2Command({
+        Bucket: binding.bucket,
+        Prefix: prefix,
+        ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+        ...(startAfter ? { StartAfter: startAfter } : {}),
+        MaxKeys: maxKeys,
+      }));
+      if (!isRecord(output)) throw new Error('Object Store list response was invalid');
+      const contents = output.Contents;
+      if (contents !== undefined && !Array.isArray(contents)) {
+        throw new Error('Object Store list contents were invalid');
+      }
+      const objects = (contents as unknown[] | undefined ?? []).flatMap((item) => {
+        if (!isRecord(item) || typeof item.Key !== 'string') return [];
+        const lastModified = item.LastModified instanceof Date
+          ? item.LastModified
+          : typeof item.LastModified === 'string'
+            ? new Date(item.LastModified)
+            : null;
+        return [{
+          key: item.Key,
+          lastModified: lastModified && Number.isNaN(lastModified.getTime())
+            ? null
+            : lastModified,
+        }];
+      });
+      return {
+        objects,
+        continuationToken: output.IsTruncated === true
+          && typeof output.NextContinuationToken === 'string'
+          ? output.NextContinuationToken
+          : null,
+      };
     },
   };
 }

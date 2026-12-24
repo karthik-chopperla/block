@@ -48,6 +48,29 @@
     </section>
   }
 
+  <section class="server-library">
+    <h2>Server document library</h2>
+    <button type="button" [disabled]="libraryBusy()" (click)="loadDocumentLibrary()">
+      {{ libraryBusy() ? 'Loading...' : 'Refresh library' }}
+    </button>
+    @if (libraryError()) {
+      <p class="status" role="status">{{ libraryError() }}</p>
+    }
+    @if (serverDocuments().length) {
+      <ul>
+        @for (document of serverDocuments(); track document.id) {
+          <li>
+            <button type="button" (click)="selectTestDocumentId(document.id)">
+              {{ document.originalName }} — {{ document.id }}
+            </button>
+          </li>
+        }
+      </ul>
+    } @else if (!libraryBusy()) {
+      <p>No accessible documents found.</p>
+    }
+  </section>
+
   @if (documentId()) {
     <dl>
       <dt>Document ID</dt>
