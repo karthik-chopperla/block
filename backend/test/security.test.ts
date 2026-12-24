@@ -13,6 +13,7 @@ let app: any;
 let request: any;
 let mutateApplications: any;
 let readApps: any;
+let sessionCookieSameSite: (production?: boolean) => 'Lax' | 'None';
 const browserOrigin = 'http://127.0.0.1:4200';
 const storedObjects = new Map<string, Buffer>();
 const storedDocuments = new Map<string, any>();
@@ -33,7 +34,7 @@ before(async () => {
   process.env.RPC_URL = 'http://127.0.0.1:1';
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
   const server = await import('../server');
-  ({ app, mutateApplications, readApps } = server);
+  ({ app, mutateApplications, readApps, sessionCookieSameSite } = server);
   server.configureLawyerRoleVerifierForTests(async () => false);
   const objectStore: PrivateDocumentObjectStore = {
     async put(key, body) {
@@ -320,6 +321,11 @@ test('browser sessions are restored from HttpOnly cookies and reject cookie CSRF
   assert.equal(logout.status, 200);
   assert.match(String(logout.headers['set-cookie'][0]), /Max-Age=0/);
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+});
+
+test('production session cookies use SameSite=None; test cookies keep SameSite=Lax', () => {
+  assert.equal(sessionCookieSameSite(true), 'None');
+  assert.equal(sessionCookieSameSite(false), 'Lax');
 });
 
 test('lawyer application list rejects unauthenticated callers', async () => {

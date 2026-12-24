@@ -1171,6 +1171,10 @@ function getSessionToken(req: Request): string | null {
   return getBearerToken(req) ?? getSessionCookie(req);
 }
 
+export function sessionCookieSameSite(production = IS_PRODUCTION): 'Lax' | 'None' {
+  return production ? 'None' : 'Lax';
+}
+
 function sessionCookie(token: string, expiresAt: number): string {
   const maxAge = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
   return [
@@ -1178,7 +1182,7 @@ function sessionCookie(token: string, expiresAt: number): string {
     'Path=/',
     `Max-Age=${maxAge}`,
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sessionCookieSameSite()}`,
     ...(IS_PRODUCTION ? ['Secure'] : []),
   ].join('; ');
 }
@@ -1189,7 +1193,7 @@ function clearedSessionCookie(): string {
     'Path=/',
     'Max-Age=0',
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sessionCookieSameSite()}`,
     ...(IS_PRODUCTION ? ['Secure'] : []),
   ].join('; ');
 }
