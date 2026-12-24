@@ -1,4 +1,4 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express, { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import helmet from 'helmet';
@@ -1171,6 +1171,10 @@ function getSessionToken(req: Request): string | null {
   return getBearerToken(req) ?? getSessionCookie(req);
 }
 
+export function sessionCookieSameSite(production = IS_PRODUCTION): 'Lax' | 'None' {
+  return production ? 'None' : 'Lax';
+}
+
 function sessionCookie(token: string, expiresAt: number): string {
   const maxAge = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
   return [
@@ -1178,7 +1182,7 @@ function sessionCookie(token: string, expiresAt: number): string {
     'Path=/',
     `Max-Age=${maxAge}`,
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sessionCookieSameSite()}`,
     ...(IS_PRODUCTION ? ['Secure'] : []),
   ].join('; ');
 }
@@ -1189,7 +1193,7 @@ function clearedSessionCookie(): string {
     'Path=/',
     'Max-Age=0',
     'HttpOnly',
-    'SameSite=Lax',
+    `SameSite=${sessionCookieSameSite()}`,
     ...(IS_PRODUCTION ? ['Secure'] : []),
   ].join('; ');
 }
@@ -1496,6 +1500,18 @@ async function requireAdmin(req: Request, res: Response, next: NextFunction): Pr
 }
 
 const app = express();
+
+export function configureReverseProxyTrust(
+  application: Express,
+  nodeEnvironment = NODE_ENV,
+  tlsTermination = process.env.TLS_TERMINATION,
+): void {
+  if (nodeEnvironment === 'production' && tlsTermination === 'reverse-proxy') {
+    application.set('trust proxy', 1);
+  }
+}
+
+configureReverseProxyTrust(app);
 
 app.disable('x-powered-by');
 app.use(helmet({
@@ -5097,6 +5113,30 @@ function handleStartupFailure(error: unknown): never {
   process.exit(1);
 }
 
+export function formatPropertySyncError(error: unknown): {
+  name: string;
+  code: string | undefined;
+  message: string;
+} {
+  if (!(error instanceof Error)) {
+    return {
+      name: 'UnknownError',
+      code: undefined,
+      message: 'Unknown property synchronization error',
+    };
+  }
+
+  const code = 'code' in error && error.code !== undefined
+    ? String(error.code)
+    : undefined;
+  const message = error.message
+    .replace(/(?:postgres(?:ql)?|https?):\/\/[^\s]+/gi, '[REDACTED_URL]')
+    .replace(/(?:password|secret|token|privateKey|DATABASE_URL|RPC_URL|PRIVATE[_-]?KEY|BEARER|AUTHORIZATION)\s*[=:]\s*[^\s]+/gi, '[REDACTED_CREDENTIAL]')
+    .replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, '[REDACTED_SECRET]');
+
+  return { name: error.name, code, message };
+}
+
 export async function startServer(port = PORT, host = HOST): Promise<Server> {
   if (pool) {
     const migration = fs.readFileSync(
@@ -5106,7 +5146,8 @@ export async function startServer(port = PORT, host = HOST): Promise<Server> {
     await pool.query(migration);
     void reconcilePendingPropertyTransactionsOnStartup();
     const synchronizePropertyEvents = () => {
-      void reconcilePropertyEventsOnStartup().catch(() => {
+      void reconcilePropertyEventsOnStartup().catch((error: unknown) => {
+        console.error('property event synchronization failed', formatPropertySyncError(error));
         console.error('property event synchronization failed; block progress was not advanced');
       });
     };
