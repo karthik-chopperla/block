@@ -14,6 +14,8 @@ let request: any;
 let mutateApplications: any;
 let readApps: any;
 let sessionCookieSameSite: (production?: boolean) => 'Lax' | 'None';
+let configureReverseProxyTrust: (application: any, nodeEnvironment?: string, tlsTermination?: string) => void;
+let formatPropertySyncError: (error: unknown) => { name: string; code: string | undefined; message: string };
 const browserOrigin = 'http://127.0.0.1:4200';
 const storedObjects = new Map<string, Buffer>();
 const storedDocuments = new Map<string, any>();
@@ -34,7 +36,14 @@ before(async () => {
   process.env.RPC_URL = 'http://127.0.0.1:1';
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
   const server = await import('../server');
-  ({ app, mutateApplications, readApps, sessionCookieSameSite } = server);
+  ({
+    app,
+    mutateApplications,
+    readApps,
+    sessionCookieSameSite,
+    configureReverseProxyTrust,
+    formatPropertySyncError,
+  } = server);
   server.configureLawyerRoleVerifierForTests(async () => false);
   const objectStore: PrivateDocumentObjectStore = {
     async put(key, body) {
@@ -326,6 +335,32 @@ test('browser sessions are restored from HttpOnly cookies and reject cookie CSRF
 test('production session cookies use SameSite=None; test cookies keep SameSite=Lax', () => {
   assert.equal(sessionCookieSameSite(true), 'None');
   assert.equal(sessionCookieSameSite(false), 'Lax');
+});
+
+test('reverse proxy trust is enabled only for production TLS reverse proxy mode', () => {
+  app.set('trust proxy', false);
+  configureReverseProxyTrust(app, 'production', 'reverse-proxy');
+  assert.equal(app.get('trust proxy'), 1);
+
+  app.set('trust proxy', false);
+  configureReverseProxyTrust(app, 'test', 'reverse-proxy');
+  assert.equal(app.get('trust proxy'), false);
+  configureReverseProxyTrust(app, 'production', 'direct');
+  assert.equal(app.get('trust proxy'), false);
+});
+
+test('property synchronization diagnostics include safe name code and message', () => {
+  const error = Object.assign(
+    new Error('RPC https://example.invalid/rpc failed; DATABASE_URL=postgresql://user:secret@example.invalid/db; privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
+    { code: 'CALL_EXCEPTION' },
+  );
+  const details = formatPropertySyncError(error);
+  assert.equal(details.name, 'Error');
+  assert.equal(details.code, 'CALL_EXCEPTION');
+  assert.doesNotMatch(details.message, /https?:\/\//i);
+  assert.doesNotMatch(details.message, /postgres(?:ql)?:\/\//i);
+  assert.doesNotMatch(details.message, /DATABASE_URL\s*=|RPC_URL\s*=|PRIVATE[_-]?KEY|privateKey\s*=|BEARER|AUTHORIZATION/i);
+  assert.doesNotMatch(details.message, /\b(?:0x)?[0-9a-fA-F]{64}\b/);
 });
 
 test('lawyer application list rejects unauthenticated callers', async () => {
