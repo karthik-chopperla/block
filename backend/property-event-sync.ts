@@ -1,3 +1,28 @@
+export const PROPERTY_EVENT_QUERY_BATCH_SIZE = 10;
+
+export async function queryEventsInBlockBatches<T>(
+  fromBlock: number,
+  toBlock: number,
+  query: (from: number, to: number) => Promise<readonly T[]>,
+): Promise<T[]> {
+  if (
+    !Number.isSafeInteger(fromBlock)
+    || !Number.isSafeInteger(toBlock)
+    || fromBlock < 0
+    || toBlock < fromBlock
+  ) {
+    throw new RangeError('invalid event query block range');
+  }
+
+  const events: T[] = [];
+  for (let start = fromBlock; start <= toBlock;) {
+    const end = start + Math.min(PROPERTY_EVENT_QUERY_BATCH_SIZE - 1, toBlock - start);
+    events.push(...await query(start, end));
+    start = end + 1;
+  }
+  return events;
+}
+
 export interface PropertyChainRevision {
   docHash: unknown;
   recordedOwner: unknown;
