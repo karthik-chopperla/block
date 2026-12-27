@@ -16,6 +16,16 @@ let readApps: any;
 let sessionCookieSameSite: (production?: boolean) => 'Lax' | 'None';
 let configureReverseProxyTrust: (application: any, nodeEnvironment?: string, tlsTermination?: string) => void;
 let formatPropertySyncError: (error: unknown) => { name: string; code: string | undefined; message: string };
+let formatRoleLookupError: (error: unknown) => { name: string; code: string | undefined; message: string };
+let formatSessionStorageError: (error: unknown) => { name: string; code: string | undefined };
+let configureSessionPersistenceForTests: (
+  persist: (tokenHash: string, address: string, expiresAt: number) => Promise<void>,
+) => () => void;
+let configureRoleLookupForTests: (verifiers: {
+  admin?: (address: string) => Promise<boolean | 'verified-admin' | 'verified-not-admin' | 'unknown'>;
+  lawyer?: (address: string) => Promise<boolean>;
+  applications?: () => Promise<any[]>;
+}) => () => void;
 const browserOrigin = 'http://127.0.0.1:4200';
 const storedObjects = new Map<string, Buffer>();
 const storedDocuments = new Map<string, any>();
@@ -43,6 +53,10 @@ before(async () => {
     sessionCookieSameSite,
     configureReverseProxyTrust,
     formatPropertySyncError,
+    formatRoleLookupError,
+    formatSessionStorageError,
+    configureSessionPersistenceForTests,
+    configureRoleLookupForTests,
   } = server);
   server.configureLawyerRoleVerifierForTests(async () => false);
   const objectStore: PrivateDocumentObjectStore = {
@@ -125,6 +139,47 @@ test('session probe returns authenticated address and admin role', async () => {
   assert.equal(probe.body.role, 'admin');
   assert.equal(typeof probe.body.expiresAt, 'number');
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+});
+
+test('session persistence failures return 503 and log only safe database diagnostics', async () => {
+  const wallet = Wallet.createRandom();
+  const challenge = await request
+    .post('/api/auth/challenge')
+    .send({ address: wallet.address });
+  const signature = await wallet.signMessage(challenge.body.message);
+  const secretMessage = [
+    'postgresql://db-user:db-password@example.test/propertyproof',
+    'Bearer secret-session-token',
+    'privateKey=0123456789abcdef0123456789abcdef0123456789abcdef',
+  ].join(' ');
+  const persistenceError = Object.assign(new Error(secretMessage), { code: '28P01' });
+  const restorePersistence = configureSessionPersistenceForTests(async () => {
+    throw persistenceError;
+  });
+  const originalConsoleError = console.error;
+  const diagnostics: unknown[][] = [];
+  console.error = (...values: unknown[]) => diagnostics.push(values);
+  try {
+    const response = await request
+      .post('/api/auth/verify')
+      .set('Origin', browserOrigin)
+      .send({ address: wallet.address, signature });
+
+    assert.equal(response.status, 503);
+    assert.deepEqual(response.body, { error: 'session storage unavailable' });
+    assert.equal(response.headers['set-cookie'], undefined);
+    assert.deepEqual(formatSessionStorageError(persistenceError), {
+      name: 'DatabaseError',
+      code: '28P01',
+    });
+    const logged = JSON.stringify(diagnostics);
+    assert.match(logged, /28P01/);
+    assert.doesNotMatch(logged, /db-password|secret-session-token|privateKey|postgresql:\/\//i);
+    assert.doesNotMatch(logged, new RegExp(wallet.address, 'i'));
+  } finally {
+    console.error = originalConsoleError;
+    restorePersistence();
+  }
 });
 
 test('mocked Express acceptance: browser session, lawyer application decision, PDF lifecycle, and access controls', async () => {
@@ -361,6 +416,239 @@ test('property synchronization diagnostics include safe name code and message', 
   assert.doesNotMatch(details.message, /postgres(?:ql)?:\/\//i);
   assert.doesNotMatch(details.message, /DATABASE_URL\s*=|RPC_URL\s*=|PRIVATE[_-]?KEY|privateKey\s*=|BEARER|AUTHORIZATION/i);
   assert.doesNotMatch(details.message, /\b(?:0x)?[0-9a-fA-F]{64}\b/);
+});
+
+test('admin RPC failure fails closed without citizen fallback', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  delete process.env.ADMIN_ADDRESS;
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => {
+      throw Object.assign(
+        new Error('getaddrinfo ENOTFOUND ethereum-sepolia-rpc.publicnode.com'),
+        { code: 'ENOTFOUND' },
+      );
+    },
+    lawyer: async () => false,
+    applications: async () => [],
+  });
+  const originalConsoleError = console.error;
+  const logs: unknown[][] = [];
+  console.error = (...args: unknown[]) => { logs.push(args); };
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error, 'role lookup unavailable');
+    assert.equal(logs.some((args) => String(args[0]).includes('admin role lookup failed')), true);
+  } finally {
+    console.error = originalConsoleError;
+    restoreRoleLookup();
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('successful admin false permits the normal non-admin flow', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => 'verified-not-admin',
+    lawyer: async () => false,
+    applications: async () => [],
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.role, 'citizen');
+  } finally {
+    restoreRoleLookup();
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('ADMIN_ADDRESS configured to another valid wallet permits non-admin fallback', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => 'verified-not-admin',
+    lawyer: async () => false,
+    applications: async () => [],
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.role, 'citizen');
+  } finally {
+    restoreRoleLookup();
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('missing trusted contract configuration returns 503 instead of citizen', async () => {
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => 'unknown',
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+  } finally {
+    restoreRoleLookup();
+  }
+});
+
+test('wrong chain returns 503 instead of citizen', async () => {
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => 'unknown',
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+  } finally {
+    restoreRoleLookup();
+  }
+});
+
+test('trusted contract mismatch returns 503 instead of citizen', async () => {
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => 'unknown',
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+  } finally {
+    restoreRoleLookup();
+  }
+});
+
+test('lawyer RPC failure falls back only to pending or citizen PostgreSQL display roles', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+  let applications: any[] = [];
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => false,
+    lawyer: async () => {
+      throw Object.assign(
+        new Error('getaddrinfo ENOTFOUND ethereum-sepolia-rpc.publicnode.com'),
+        { code: 'ENOTFOUND' },
+      );
+    },
+    applications: async () => applications,
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+
+    applications = [{ walletAddress: wallet.address, status: 'pending' }];
+    const pending = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(pending.status, 200);
+    assert.equal(pending.body.role, 'pending-lawyer');
+
+    applications = [{ walletAddress: wallet.address, status: 'approved' }];
+    const approvedFallback = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(approvedFallback.status, 200);
+    assert.equal(approvedFallback.body.role, 'citizen');
+
+    applications = [];
+    const citizen = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(citizen.status, 200);
+    assert.equal(citizen.body.role, 'citizen');
+  } finally {
+    restoreRoleLookup();
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('lawyer application lookup failure remains a 503 after RPC fallback', async () => {
+  const previousAdmin = process.env.ADMIN_ADDRESS;
+  process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: async () => false,
+    lawyer: async () => {
+      throw Object.assign(new Error('getaddrinfo ENOTFOUND ethereum-sepolia-rpc.publicnode.com'), { code: 'ENOTFOUND' });
+    },
+    applications: async () => {
+      throw Object.assign(new Error('relation "lawyer_applications" does not exist'), { code: '42P01' });
+    },
+  });
+  try {
+    const wallet = Wallet.createRandom();
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+    assert.equal(response.body.error, 'role lookup unavailable');
+  } finally {
+    restoreRoleLookup();
+    if (previousAdmin === undefined) delete process.env.ADMIN_ADDRESS;
+    else process.env.ADMIN_ADDRESS = previousAdmin;
+  }
+});
+
+test('role lookup diagnostics redact credentials and private keys', () => {
+  const error = Object.assign(
+    new Error(
+      'wallet=0x1234567890abcdef1234567890abcdef12345678 '
+      + 'bearer=header.payload.signature '
+      + 'cookie=session=abc123 '
+      + 'DATABASE_URL=postgresql://user:secret@example.invalid/db '
+      + 'RPC_URL=https://example.invalid/rpc '
+      + 'password=secret apiKey=key123 '
+      + 'privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ),
+    { code: '42P01' },
+  );
+  const details = formatRoleLookupError(error);
+  assert.equal(details.code, '42P01');
+  assert.equal(details.message, 'database role lookup failed');
+  assert.doesNotMatch(JSON.stringify(details), /0x1234567890abcdef1234567890abcdef12345678/i);
+  assert.doesNotMatch(JSON.stringify(details), /header\.payload\.signature/i);
+  assert.doesNotMatch(JSON.stringify(details), /abc123|session=/i);
+  assert.doesNotMatch(JSON.stringify(details), /postgres(?:ql)?:\/\//i);
+  assert.doesNotMatch(JSON.stringify(details), /https?:\/\//i);
+  assert.doesNotMatch(JSON.stringify(details), /password|secret|apiKey|privateKey|DATABASE_URL|RPC_URL|token/i);
 });
 
 test('lawyer application list rejects unauthenticated callers', async () => {

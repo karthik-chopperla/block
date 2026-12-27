@@ -49,6 +49,7 @@ import {
   PropertyOwnershipReplayEvent,
   PropertyChainRevision,
   propertyEventLogIndex,
+  queryEventsInBlockBatches,
   reconstructPropertyOwnership,
   PropertyRevisionEvent,
   replayPropertyOwnersFromCanonicalEvents,
@@ -272,7 +273,10 @@ interface ComposerBackendService {
 }
 
 let documentMetadataRepositoryForTests: DocumentMetadataRepository | null = null;
+let adminRoleVerifierForTests: ((address: string) => Promise<boolean | 'verified-admin' | 'verified-not-admin' | 'unknown'>) | null = null;
 let lawyerRoleVerifierForTests: ((address: string) => Promise<boolean>) | null = null;
+let readAppsDatabaseVerifierForTests: (() => Promise<LawyerApp[]>) | null = null;
+let persistSessionForTests: ((tokenHash: string, address: string, expiresAt: number) => Promise<void>) | null = null;
 let documentObjectStore: PrivateDocumentObjectStore | null = null;
 
 if (NODE_ENV === 'test') {
@@ -340,6 +344,38 @@ export function configureLawyerRoleVerifierForTests(
   };
 }
 
+export function configureRoleLookupForTests(
+  verifiers: {
+    admin?: (address: string) => Promise<boolean | 'verified-admin' | 'verified-not-admin' | 'unknown'>;
+    lawyer?: (address: string) => Promise<boolean>;
+    applications?: () => Promise<LawyerApp[]>;
+  },
+): () => void {
+  if (NODE_ENV !== 'test') throw new Error('test role verification is only available in tests');
+  const previousAdmin = adminRoleVerifierForTests;
+  const previousLawyer = lawyerRoleVerifierForTests;
+  const previousApplications = readAppsDatabaseVerifierForTests;
+  adminRoleVerifierForTests = verifiers.admin ?? null;
+  lawyerRoleVerifierForTests = verifiers.lawyer ?? null;
+  readAppsDatabaseVerifierForTests = verifiers.applications ?? null;
+  return () => {
+    adminRoleVerifierForTests = previousAdmin;
+    lawyerRoleVerifierForTests = previousLawyer;
+    readAppsDatabaseVerifierForTests = previousApplications;
+  };
+}
+
+export function configureSessionPersistenceForTests(
+  persist: (tokenHash: string, address: string, expiresAt: number) => Promise<void>,
+): () => void {
+  if (NODE_ENV !== 'test') throw new Error('test session persistence is only available in tests');
+  const previousPersistence = persistSessionForTests;
+  persistSessionForTests = persist;
+  return () => {
+    persistSessionForTests = previousPersistence;
+  };
+}
+
 export async function closePostgresPoolForTests(): Promise<void> {
   if (NODE_ENV !== 'test') throw new Error('test database shutdown is only available in tests');
   await pool?.end();
@@ -363,7 +399,9 @@ function tokenHash(token: string): string {
 }
 
 async function createSession(token: string, address: string, expiresAt: number): Promise<void> {
-  if (pool) {
+  if (persistSessionForTests) {
+    await persistSessionForTests(tokenHash(token), address, expiresAt);
+  } else if (pool) {
     await pool.query(
       `INSERT INTO auth_sessions (token_hash, wallet_address, expires_at)
        VALUES ($1, $2, to_timestamp($3 / 1000.0))
@@ -987,6 +1025,9 @@ function appRowToLawyerApp(row: any): LawyerApp {
 }
 
 async function readAppsDatabase(): Promise<LawyerApp[]> {
+  if (NODE_ENV === 'test' && readAppsDatabaseVerifierForTests) {
+    return readAppsDatabaseVerifierForTests();
+  }
   if (!pool) return readApps();
   const result = await pool.query(
     `SELECT id, full_name, email, wallet_address, bar_license_number, jurisdiction,
@@ -1218,17 +1259,61 @@ async function requireSession(req: Request, res: Response, next: NextFunction): 
   next();
 }
 
-async function isAdminAddress(address: string): Promise<boolean> {
-  const runtimeAdminAddress = process.env.ADMIN_ADDRESS?.toLowerCase();
-  if (runtimeAdminAddress) return address.toLowerCase() === runtimeAdminAddress;
-  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return false;
+export type AdminAddressStatus =
+  | 'verified-admin'
+  | 'verified-not-admin'
+  | 'unknown';
+
+async function getAdminAddressStatus(address: string): Promise<AdminAddressStatus> {
+  if (NODE_ENV === 'test' && adminRoleVerifierForTests) {
+    const result = await adminRoleVerifierForTests(address);
+    if (result === 'verified-admin' || result === 'verified-not-admin' || result === 'unknown') {
+      return result;
+    }
+    return result ? 'verified-admin' : 'verified-not-admin';
+  }
+
+  const runtimeAdminAddress = process.env.ADMIN_ADDRESS?.trim();
+  if (runtimeAdminAddress) {
+    if (!isAddress(runtimeAdminAddress) || !isAddress(address)) {
+      throw new Error('administrator address verification unavailable');
+    }
+    return getAddress(address).toLowerCase() === getAddress(runtimeAdminAddress).toLowerCase()
+      ? 'verified-admin'
+      : 'verified-not-admin';
+  }
+
+  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) {
+    throw new Error('trusted contract configuration unavailable');
+  }
 
   const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
   const network = await provider.getNetwork();
-  if (network.chainId !== CHAIN_ID) return false;
-  if (!await isTrustedContractAddress(provider)) return false;
+  if (network.chainId !== CHAIN_ID) throw new Error('unexpected administrator registry network');
+  if (!isAddress(CONTRACT_ADDRESS) || !isAddress(TRUSTED_CONTRACT_ADDRESS)) {
+    throw new Error('trusted contract configuration unavailable');
+  }
+  if (getAddress(CONTRACT_ADDRESS).toLowerCase() !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()) {
+    throw new Error('trusted contract configuration mismatch');
+  }
+  const code = await provider.getCode(TRUSTED_CONTRACT_ADDRESS);
+  if (!code || code === '0x') throw new Error('trusted contract bytecode unavailable');
+  if (keccak256(code).toLowerCase() !== TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase()) {
+    throw new Error('trusted contract runtime mismatch');
+  }
+
   const contract = new Contract(CONTRACT_ADDRESS, ['function superAdmin() view returns (address)'], provider);
-  return String(await contract['superAdmin']()).toLowerCase() === address.toLowerCase();
+  const superAdmin = await contract['superAdmin']();
+  if (!isAddress(String(superAdmin))) throw new Error('administrator registry returned invalid address');
+  return getAddress(String(superAdmin)).toLowerCase() === getAddress(address).toLowerCase()
+    ? 'verified-admin'
+    : 'verified-not-admin';
+}
+
+async function isAdminAddress(address: string): Promise<boolean> {
+  const status = await getAdminAddressStatus(address);
+  if (status === 'unknown') throw new Error('administrator role verification unavailable');
+  return status === 'verified-admin';
 }
 
 async function isLawyerAddress(address: string): Promise<boolean> {
@@ -1403,7 +1488,8 @@ export async function synchronizeOwnershipEvents(
 
   if (!reorganizationDetected) {
     const eventFilter = contract.filters['OwnershipTransferred']();
-    const events = await contract.queryFilter(eventFilter, startBlock, endBlock);
+    const events = await queryEventsInBlockBatches(startBlock, endBlock, (from, to) =>
+      contract.queryFilter(eventFilter, from, to));
     const seen = new Set<string>();
     for (const event of events) {
       const typedEvent = event as unknown as {
@@ -1637,7 +1723,8 @@ app.post('/api/auth/verify', authLimiter, async (req: Request, res: Response) =>
   const expiresAt = Date.now() + 60 * 60 * 1000;
   try {
     await createSession(token, address, expiresAt);
-  } catch {
+  } catch (error) {
+    console.error('session persistence failed', formatSessionStorageError(error));
     res.status(503).json({ error: 'session storage unavailable' });
     return;
   }
@@ -1667,15 +1754,33 @@ app.get('/api/auth/session', requireSession, async (req: Request, res: Response)
   const session = (req as Request & { session: Session }).session;
   session.address = String(session.address).trim().toLowerCase();
   try {
-    if (await isAdminAddress(session.address)) {
+    const adminStatus = await getAdminAddressStatus(session.address);
+    if (adminStatus === 'unknown') {
+      console.error('admin role lookup failed', formatRoleLookupError(new Error('administrator role verification unavailable')));
+      res.status(503).json({ error: 'role lookup unavailable' });
+      return;
+    }
+    if (adminStatus === 'verified-admin') {
       res.json({ address: session.address, expiresAt: session.expiresAt, role: 'admin' });
       return;
     }
+  } catch (error) {
+    console.error('admin role lookup failed', formatRoleLookupError(error));
+    res.status(503).json({ error: 'role lookup unavailable' });
+    return;
+  }
+
+  try {
     if (await isLawyerAddress(session.address)) {
       res.json({ address: session.address, expiresAt: session.expiresAt, role: 'lawyer' });
       return;
     }
-    const apps = pool ? await readAppsDatabase() : readApps();
+  } catch (error) {
+    console.error('lawyer role lookup failed', formatRoleLookupError(error));
+  }
+
+  try {
+    const apps = await readAppsDatabase();
     const pending = apps.some(
       (application) =>
         application.walletAddress.trim().toLowerCase() === session.address.toLowerCase()
@@ -1686,7 +1791,8 @@ app.get('/api/auth/session', requireSession, async (req: Request, res: Response)
       expiresAt: session.expiresAt,
       role: pending ? 'pending-lawyer' : 'citizen',
     });
-  } catch {
+  } catch (error) {
+    console.error('lawyer application role lookup failed', formatRoleLookupError(error));
     res.status(503).json({ error: 'role lookup unavailable' });
   }
 });
@@ -2573,9 +2679,12 @@ export async function reconcilePropertyEventsOnStartup(): Promise<void> {
       const canonicalEnd = Math.min(lastProcessed, latest);
       const canonicalGroups = canonicalEnd >= compareFrom
         ? await Promise.all([
-          contract.queryFilter(contract.filters['PropertyRegistered'](), compareFrom, canonicalEnd),
-          contract.queryFilter(contract.filters['PropertyAmended'](), compareFrom, canonicalEnd),
-          contract.queryFilter(contract.filters['OwnershipTransferred'](), compareFrom, canonicalEnd),
+          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+            contract.queryFilter(contract.filters['PropertyRegistered'](), from, to)),
+          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+            contract.queryFilter(contract.filters['PropertyAmended'](), from, to)),
+          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+            contract.queryFilter(contract.filters['OwnershipTransferred'](), from, to)),
         ])
         : [];
       const canonicalEvents = canonicalGroups.length ? indexPropertyContractEvents(canonicalGroups) : [];
@@ -2661,9 +2770,12 @@ export async function reconcilePropertyEventsOnStartup(): Promise<void> {
     const end = Math.min(finalized, start + 499);
 
     const eventGroups = await Promise.all([
-      contract.queryFilter(contract.filters['PropertyRegistered'](), start, end),
-      contract.queryFilter(contract.filters['PropertyAmended'](), start, end),
-      contract.queryFilter(contract.filters['OwnershipTransferred'](), start, end),
+      queryEventsInBlockBatches(start, end, (from, to) =>
+        contract.queryFilter(contract.filters['PropertyRegistered'](), from, to)),
+      queryEventsInBlockBatches(start, end, (from, to) =>
+        contract.queryFilter(contract.filters['PropertyAmended'](), from, to)),
+      queryEventsInBlockBatches(start, end, (from, to) =>
+        contract.queryFilter(contract.filters['OwnershipTransferred'](), from, to)),
     ]);
     const events = indexPropertyContractEvents(eventGroups);
     const historyByProperty = new Map<string, readonly PropertyChainRevision[]>();
@@ -5122,7 +5234,7 @@ export function formatPropertySyncError(error: unknown): {
     return {
       name: 'UnknownError',
       code: undefined,
-      message: 'Unknown property synchronization error',
+      message: 'Unknown error',
     };
   }
 
@@ -5135,6 +5247,65 @@ export function formatPropertySyncError(error: unknown): {
     .replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, '[REDACTED_SECRET]');
 
   return { name: error.name, code, message };
+}
+
+export function formatRoleLookupError(error: unknown): {
+  name: string;
+  code: string | undefined;
+  message: string;
+} {
+  if (!(error instanceof Error)) {
+    return { name: 'UnknownError', code: undefined, message: 'role lookup unavailable' };
+  }
+
+  const rawCode = 'code' in error && error.code !== undefined ? String(error.code) : undefined;
+  const allowedCodes = new Set([
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ETIMEDOUT',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'CALL_EXCEPTION',
+    'NETWORK_ERROR',
+    'SERVER_ERROR',
+    'TIMEOUT',
+    '42P01',
+    '42703',
+  ]);
+  const code = rawCode && allowedCodes.has(rawCode) ? rawCode : undefined;
+
+  let name = 'Error';
+  if (error.name === 'TypeError') name = 'TypeError';
+  else if (error.name === 'TimeoutError') name = 'TimeoutError';
+
+  return {
+    name,
+    code,
+    message: code && ['42P01', '42703'].includes(code)
+      ? 'database role lookup failed'
+      : code
+        ? 'role lookup network or contract failure'
+        : 'role lookup unavailable',
+  };
+}
+
+export function formatSessionStorageError(error: unknown): {
+  name: string;
+  code: string | undefined;
+} {
+  const allowedCodes = new Set([
+    '08000', '08001', '08003', '08004', '08006', '08007', '08P01',
+    '28P01', '3D000', '42501', '42P01', '42703', '23505', '57014',
+    'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET',
+  ]);
+  const rawCode = safeReadProperty(error, 'code');
+  const code = typeof rawCode === 'string' && allowedCodes.has(rawCode)
+    ? rawCode
+    : undefined;
+  const name = error instanceof Error && error.name === 'TypeError'
+    ? 'TypeError'
+    : error instanceof Error ? 'DatabaseError' : 'UnknownError';
+  return { name, code };
 }
 
 export async function startServer(port = PORT, host = HOST): Promise<Server> {

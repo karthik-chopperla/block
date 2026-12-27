@@ -5,6 +5,7 @@ import {
   findFirstReorganizedPropertyBlock,
   orderPropertyEvents,
   propertyEventLogIndex,
+  queryEventsInBlockBatches,
   reconstructPropertyOwnership,
   reconstructPropertyRevision,
   replayPropertyOwnersFromCanonicalEvents,
@@ -12,6 +13,41 @@ import {
   PropertyOwnershipReplayEvent,
   PropertyRevisionEvent,
 } from '../property-event-sync';
+
+test('event RPC queries use complete, non-overlapping batches of at most 10 blocks', async () => {
+  const queriedRanges: Array<[number, number]> = [];
+  const events = await queryEventsInBlockBatches(1, 21, async (from, to) => {
+    queriedRanges.push([from, to]);
+    return Array.from({ length: to - from + 1 }, (_, offset) => from + offset);
+  });
+
+  assert.deepEqual(queriedRanges, [[1, 10], [11, 20], [21, 21]]);
+  assert.deepEqual(events, Array.from({ length: 21 }, (_, index) => index + 1));
+});
+
+test('failed event batch rejects the sync and a retry re-reads the complete range', async () => {
+  const firstAttemptRanges: Array<[number, number]> = [];
+  let failSecondBatch = true;
+  await assert.rejects(queryEventsInBlockBatches(1, 21, async (from, to) => {
+    firstAttemptRanges.push([from, to]);
+    if (from === 11 && failSecondBatch) {
+      failSecondBatch = false;
+      throw new Error('temporary RPC failure');
+    }
+    return Array.from({ length: to - from + 1 }, (_, offset) => from + offset);
+  }), /temporary RPC failure/);
+
+  const retryRanges: Array<[number, number]> = [];
+  const retriedEvents = await queryEventsInBlockBatches(1, 21, async (from, to) => {
+    retryRanges.push([from, to]);
+    return Array.from({ length: to - from + 1 }, (_, offset) => from + offset);
+  });
+
+  assert.deepEqual(firstAttemptRanges, [[1, 10], [11, 20]]);
+  assert.deepEqual(retryRanges, [[1, 10], [11, 20], [21, 21]]);
+  assert.equal(new Set(retriedEvents).size, 21);
+  assert.deepEqual(retriedEvents, Array.from({ length: 21 }, (_, index) => index + 1));
+});
 
 test('missed amendment event reconstructs its full revision row from trusted contract history', () => {
   const history: PropertyChainRevision[] = [
