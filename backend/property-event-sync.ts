@@ -1,5 +1,20 @@
 export const PROPERTY_EVENT_QUERY_BATCH_SIZE = 10;
 
+export function propertySyncRunEndBlock(startBlock: number, finalizedBlock: number): number {
+  if (
+    !Number.isSafeInteger(startBlock)
+    || !Number.isSafeInteger(finalizedBlock)
+    || startBlock < 0
+    || finalizedBlock < startBlock
+  ) {
+    throw new RangeError('invalid property sync block range');
+  }
+  return Math.min(
+    finalizedBlock,
+    startBlock + PROPERTY_EVENT_QUERY_BATCH_SIZE - 1,
+  );
+}
+
 export async function queryEventsInBlockBatches<T>(
   fromBlock: number,
   toBlock: number,

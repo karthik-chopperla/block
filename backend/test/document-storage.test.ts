@@ -36,6 +36,7 @@ function fakeStore() {
       objects.delete(key);
       storeObjects.delete(key);
     },
+    async checkAvailability() {},
     async list(prefix) {
       const entries: StoredDocumentObject[] = [...storeObjects.entries()]
         .filter(([key]) => key.startsWith(prefix))
@@ -116,6 +117,7 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
     async send(command: { kind: string; input: Record<string, unknown> }): Promise<unknown> {
       commands.push(command);
       if (command.kind === 'get') return { Body: Readable.from([pdf]) };
+      if (command.kind === 'head') return {};
       if (command.kind === 'list') {
         return {
           Contents: [{ Key: 'documents/example.pdf', LastModified: new Date('2026-01-01T00:00:00Z') }],
@@ -149,12 +151,16 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
     DeleteObjectCommand: class extends FakeCommand {
       constructor(input: Record<string, unknown>) { super('delete', input); }
     } as never,
+    HeadBucketCommand: class extends FakeCommand {
+      constructor(input: Record<string, unknown>) { super('head', input); }
+    } as never,
     ListObjectsV2Command: class extends FakeCommand {
       constructor(input: Record<string, unknown>) { super('list', input); }
     } as never,
   });
 
   await store.put('documents/example.pdf', pdf, 'application/pdf');
+  await store.checkAvailability(100);
   const fetched = await store.get('documents/example.pdf');
   assert.ok(fetched);
   const fetchedChunks: Buffer[] = [];
@@ -167,11 +173,45 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
   assert.equal(page.continuationToken, 'next-page');
   await store.delete('documents/example.pdf');
 
-  assert.deepEqual(commands.map((command) => command.kind), ['put', 'get', 'list', 'delete']);
+  assert.deepEqual(commands.map((command) => command.kind), ['put', 'head', 'get', 'list', 'delete']);
   assert.equal(commands[0].input.Bucket, binding.bucket);
   assert.equal(commands[0].input.ContentType, 'application/pdf');
-  assert.equal(commands[2].input.ContinuationToken, 'previous-page');
-  assert.equal(commands[2].input.StartAfter, 'documents/previous.pdf');
+  assert.equal(commands[3].input.ContinuationToken, 'previous-page');
+  assert.equal(commands[3].input.StartAfter, 'documents/previous.pdf');
+});
+
+test('S3 readiness check aborts a hanging request at its configured timeout', async () => {
+  let observedSignal: AbortSignal | undefined;
+  class HangingClient {
+    constructor(_config: unknown) {}
+    async send(_command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown> {
+      observedSignal = options?.abortSignal;
+      return new Promise((_resolve, reject) => {
+        observedSignal?.addEventListener('abort', () => reject(new Error('request aborted')), {
+          once: true,
+        });
+      });
+    }
+  }
+  class FakeCommand {
+    constructor(_input: Record<string, unknown>) {}
+  }
+  const store = createS3DocumentObjectStore({
+    url: 'https://objects.example.test',
+    bucket: 'private-documents',
+    accessKeyId: 'test-access-key',
+    secretAccessKey: 'test-secret-key',
+  }, {
+    S3Client: HangingClient as never,
+    PutObjectCommand: FakeCommand as never,
+    GetObjectCommand: FakeCommand as never,
+    DeleteObjectCommand: FakeCommand as never,
+    HeadBucketCommand: FakeCommand as never,
+    ListObjectsV2Command: FakeCommand as never,
+  });
+
+  await assert.rejects(store.checkAvailability(10), /availability check timed out/);
+  assert.equal(observedSignal?.aborted, true);
 });
 
 test('PDF validation parses structure and retrieved-byte integrity rejects mismatches', async () => {

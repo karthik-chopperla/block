@@ -32,6 +32,10 @@ test('isolated PostgreSQL + Express acceptance: wallet sessions, lawyer applicat
     path.join(__dirname, '..', 'migrations', '001_round5_postgres.sql'),
     'utf8',
   );
+  const authChallengeMigration = readFileSync(
+    path.join(__dirname, '..', 'migrations', '003_auth_challenges.sql'),
+    'utf8',
+  );
   const admin = Wallet.createRandom();
   const applicant = Wallet.createRandom();
   const approvedLawyer = Wallet.createRandom();
@@ -46,6 +50,7 @@ test('isolated PostgreSQL + Express acceptance: wallet sessions, lawyer applicat
   try {
     await assertPostgres17TestTarget(pool);
     await pool.query(migration);
+    await pool.query(authChallengeMigration);
     const server = await import('../server');
     const onChainLawyers = new Set([
       approvedLawyer.address.toLowerCase(),

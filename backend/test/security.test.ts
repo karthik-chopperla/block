@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import supertest from 'supertest';
 import { Wallet } from 'ethers';
 import { PDFDocument } from 'pdf-lib';
+import type { AuthChallengeStore } from '../auth-challenges';
 import { PrivateDocumentObjectStore } from '../document-object-store';
 
 let app: any;
@@ -21,6 +22,7 @@ let formatSessionStorageError: (error: unknown) => { name: string; code: string 
 let configureSessionPersistenceForTests: (
   persist: (tokenHash: string, address: string, expiresAt: number) => Promise<void>,
 ) => () => void;
+let configureAuthChallengeStoreForTests: (store: AuthChallengeStore) => () => void;
 let configureRoleLookupForTests: (verifiers: {
   admin?: (address: string) => Promise<boolean | 'verified-admin' | 'verified-not-admin' | 'unknown'>;
   lawyer?: (address: string) => Promise<boolean>;
@@ -56,8 +58,32 @@ before(async () => {
     formatRoleLookupError,
     formatSessionStorageError,
     configureSessionPersistenceForTests,
+    configureAuthChallengeStoreForTests,
     configureRoleLookupForTests,
   } = server);
+  const testChallenges = new Map<string, { nonce: string; expiresAt: number }>();
+  configureAuthChallengeStoreForTests({
+    async create(address, nonce, expiresInMs) {
+      testChallenges.set(address, { nonce, expiresAt: Date.now() + expiresInMs });
+    },
+    async get(address) {
+      const challenge = testChallenges.get(address);
+      if (!challenge || challenge.expiresAt <= Date.now()) {
+        testChallenges.delete(address);
+        return null;
+      }
+      return challenge;
+    },
+    async consume(address, nonce) {
+      const challenge = testChallenges.get(address);
+      if (!challenge || challenge.nonce !== nonce || challenge.expiresAt <= Date.now()) {
+        testChallenges.delete(address);
+        return false;
+      }
+      testChallenges.delete(address);
+      return true;
+    },
+  });
   server.configureLawyerRoleVerifierForTests(async () => false);
   const objectStore: PrivateDocumentObjectStore = {
     async put(key, body) {
@@ -71,6 +97,7 @@ before(async () => {
     async delete(key) {
       storedObjects.delete(key);
     },
+    async checkAvailability() {},
     async list() {
       return {
         objects: [...storedObjects.keys()].map((key) => ({ key, lastModified: new Date() })),
@@ -141,6 +168,58 @@ test('session probe returns authenticated address and admin role', async () => {
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
 });
 
+test('health remains a liveness check and readiness fails closed without PostgreSQL', async () => {
+  const health = await request.get('/api/health');
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.body, { ok: true, service: 'property-proof-backend' });
+
+  const readiness = await request.get('/api/ready');
+  assert.equal(readiness.status, 503);
+  assert.deepEqual(readiness.body, { ready: false, service: 'property-proof-backend' });
+});
+
+test('valid wallet challenges can be consumed only once', async () => {
+  const wallet = Wallet.createRandom();
+  const challenge = await request.post('/api/auth/challenge').send({ address: wallet.address });
+  assert.equal(challenge.status, 200);
+  const signature = await wallet.signMessage(challenge.body.message);
+
+  const firstVerification = await request.post('/api/auth/verify').send({
+    address: wallet.address,
+    signature,
+  });
+  const replay = await request.post('/api/auth/verify').send({
+    address: wallet.address,
+    signature,
+  });
+
+  assert.equal(firstVerification.status, 200);
+  assert.equal(replay.status, 401);
+});
+
+test('challenge persistence failures fail closed with 503', async () => {
+  const restoreStore = configureAuthChallengeStoreForTests({
+    async create() {
+      throw new Error('test database unavailable');
+    },
+    async get() {
+      throw new Error('test database unavailable');
+    },
+    async consume() {
+      throw new Error('test database unavailable');
+    },
+  });
+
+  try {
+    const response = await request
+      .post('/api/auth/challenge')
+      .send({ address: Wallet.createRandom().address });
+    assert.equal(response.status, 503);
+  } finally {
+    restoreStore();
+  }
+});
+
 test('session persistence failures return 503 and log only safe database diagnostics', async () => {
   const wallet = Wallet.createRandom();
   const challenge = await request
@@ -180,6 +259,33 @@ test('session persistence failures return 503 and log only safe database diagnos
     console.error = originalConsoleError;
     restorePersistence();
   }
+});
+
+test('startup diagnostics omit bearer tokens, cookies, credentials, and raw connection details', () => {
+  const error = Object.assign(
+    new Error([
+      'Authorization: Bearer auth-token-secret',
+      'Proxy-Authorization: Bearer proxy-token-secret',
+      'Cookie: session=cookie-secret',
+      'postgresql://db-user:db-password@database.example.test/propertyproof',
+    ].join('; ')),
+    {
+      code: 'ENOTFOUND',
+      headers: {
+        authorization: 'Bearer header-token-secret',
+        cookie: 'session=header-cookie-secret',
+      },
+      connectionString: 'postgresql://another-user:another-password@db.example.test/app',
+    },
+  );
+  const formatted = formatSessionStorageError(error);
+  const logged = JSON.stringify(['backend startup failed', formatted]);
+
+  assert.deepEqual(formatted, { name: 'DatabaseError', code: 'ENOTFOUND' });
+  assert.doesNotMatch(
+    logged,
+    /auth-token-secret|proxy-token-secret|cookie-secret|db-password|header-token-secret|header-cookie-secret|another-password|postgresql:\/\//i,
+  );
 });
 
 test('mocked Express acceptance: browser session, lawyer application decision, PDF lifecycle, and access controls', async () => {
@@ -406,16 +512,46 @@ test('reverse proxy trust is enabled only for production TLS reverse proxy mode'
 
 test('property synchronization diagnostics include safe name code and message', () => {
   const error = Object.assign(
-    new Error('RPC https://example.invalid/rpc failed; DATABASE_URL=postgresql://user:secret@example.invalid/db; privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
+    new Error(
+      'RPC https://eth-sepolia.g.alchemy.com/v2/fake_test_key failed; '
+      + 'RPC_URL=https://eth-sepolia.g.alchemy.com/v2/fake_test_key; '
+      + 'DATABASE_URL=postgresql://user:secret@example.invalid/db; '
+      + 'apiKey=fake_test_key; '
+      + 'privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ),
     { code: 'CALL_EXCEPTION' },
   );
   const details = formatPropertySyncError(error);
   assert.equal(details.name, 'Error');
   assert.equal(details.code, 'CALL_EXCEPTION');
   assert.doesNotMatch(details.message, /https?:\/\//i);
+  assert.doesNotMatch(details.message, /eth-sepolia\.g\.alchemy\.com|fake_test_key/i);
   assert.doesNotMatch(details.message, /postgres(?:ql)?:\/\//i);
   assert.doesNotMatch(details.message, /DATABASE_URL\s*=|RPC_URL\s*=|PRIVATE[_-]?KEY|privateKey\s*=|BEARER|AUTHORIZATION/i);
   assert.doesNotMatch(details.message, /\b(?:0x)?[0-9a-fA-F]{64}\b/);
+});
+
+test('property synchronization diagnostics redact complete authorization bearer values', () => {
+  const authorizationToken = 'authorization-token-secret';
+  const proxyAuthorizationToken = 'proxy-authorization-token-secret';
+  const standaloneToken = 'standalone-bearer-token-secret';
+  const error = new Error(
+    `Authorization:\t bEaReR \t${authorizationToken}; `
+    + `pRoXy-AuThOrIzAtIoN :\r\n Bearer ${proxyAuthorizationToken}; `
+    + `upstream returned BEARER\n${standaloneToken}`,
+  );
+
+  const details = formatPropertySyncError(error);
+
+  assert.match(details.message, /upstream returned/i);
+  assert.doesNotMatch(
+    details.message,
+    new RegExp(
+      `${authorizationToken}|${proxyAuthorizationToken}|${standaloneToken}`,
+      'i',
+    ),
+  );
+  assert.doesNotMatch(details.message, /authorization-token-secret|proxy-authorization-token-secret/i);
 });
 
 test('admin RPC failure fails closed without citizen fallback', async () => {

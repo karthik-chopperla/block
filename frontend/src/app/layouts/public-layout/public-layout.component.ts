@@ -1,6 +1,8 @@
-import { Component, inject } from '@angular/core';
+import { Component, computed, inject, OnInit } from '@angular/core';
 import { Router, RouterLink, RouterOutlet } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
+import { NetworkStatusService } from '../../services/network-status.service';
+import { formatNetworkDisplay } from '../../shared/network-display';
 
 @Component({
   selector: 'app-public-layout',
@@ -9,9 +11,15 @@ import { AuthService } from '../../services/auth.service';
   templateUrl: './public-layout.component.html',
   styleUrl: './public-layout.component.scss',
 })
-export class PublicLayoutComponent {
+export class PublicLayoutComponent implements OnInit {
   protected auth = inject(AuthService);
   private router = inject(Router);
+  private readonly networkStatus = inject(NetworkStatusService);
+  protected readonly networkLabel = computed(() => formatNetworkDisplay(this.networkStatus.status()));
+
+  ngOnInit(): void {
+    void this.networkStatus.refresh();
+  }
 
   short(addr: string | null): string {
     if (!addr) return '';

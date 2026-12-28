@@ -5,6 +5,7 @@ import {
   findFirstReorganizedPropertyBlock,
   orderPropertyEvents,
   propertyEventLogIndex,
+  propertySyncRunEndBlock,
   queryEventsInBlockBatches,
   reconstructPropertyOwnership,
   reconstructPropertyRevision,
@@ -13,6 +14,12 @@ import {
   PropertyOwnershipReplayEvent,
   PropertyRevisionEvent,
 } from '../property-event-sync';
+
+test('property sync advances in at most 10 finalized blocks per interval', () => {
+  assert.equal(propertySyncRunEndBlock(1, 100), 10);
+  assert.equal(propertySyncRunEndBlock(11, 100), 20);
+  assert.equal(propertySyncRunEndBlock(21, 25), 25);
+});
 
 test('event RPC queries use complete, non-overlapping batches of at most 10 blocks', async () => {
   const queriedRanges: Array<[number, number]> = [];
