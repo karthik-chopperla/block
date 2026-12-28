@@ -8,6 +8,14 @@ import fs from 'fs';
 import crypto from 'crypto';
 import type { Server } from 'http';
 import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
+import { RateLimitedJsonRpcProvider } from './rate-limited-json-rpc-provider';
+import { runWithPostgresRpcGate } from './shared-rpc-gate';
+import { verifyRpcChainId } from './network-identity';
+import {
+  parseRpcQuotaConfig,
+  RpcQuotaLimitError,
+  runWithRpcSynchronization,
+} from './rpc-quota';
 import { z } from 'zod';
 import { Pool, PoolClient } from 'pg';
 import { Readable } from 'stream';
@@ -49,6 +57,7 @@ import {
   PropertyOwnershipReplayEvent,
   PropertyChainRevision,
   propertyEventLogIndex,
+  propertySyncRunEndBlock,
   queryEventsInBlockBatches,
   reconstructPropertyOwnership,
   PropertyRevisionEvent,
@@ -138,13 +147,37 @@ export function documentObjectGetDiagnostic(error: unknown): DocumentObjectGetDi
 }
 
 const PORT = Number(process.env.PORT ?? 4500);
-const CHAIN_ID = BigInt(process.env.CHAIN_ID ?? '31337');
+const NODE_ENV = process.env.NODE_ENV ?? 'development';
+const IS_PRODUCTION = isProductionRuntime(process.env.NODE_ENV, process.env.COMPOSER_DB_URL);
+const configuredChainId = process.env.CHAIN_ID;
+const CHAIN_ID = configuredChainId
+  ? BigInt(configuredChainId)
+  : IS_PRODUCTION ? null : 31337n;
 const PROPERTY_CONFIRMATION_DEPTH = 12;
-const RPC_URL = process.env.RPC_URL ?? 'http://127.0.0.1:8545';
+const RPC_URL = process.env.RPC_URL
+  ?? (IS_PRODUCTION ? '' : 'http://127.0.0.1:8545');
+const configuredRpcInterval = process.env.RPC_MIN_INTERVAL_MS;
+const parsedRpcInterval = configuredRpcInterval === undefined
+  ? 2_000
+  : Number(configuredRpcInterval);
+if (
+  !Number.isSafeInteger(parsedRpcInterval)
+  || parsedRpcInterval < 2_000
+  || parsedRpcInterval > 24 * 60 * 60 * 1_000
+) {
+  throw new Error('RPC_MIN_INTERVAL_MS must be between 2000 and 86400000');
+}
+const RPC_MIN_INTERVAL_MS = parsedRpcInterval;
+const RPC_QUOTA_CONFIG = parseRpcQuotaConfig(process.env);
 const ROOT = __dirname;
 const contractMetadataPath = path.join(ROOT, '..', 'frontend', 'src', 'assets', 'PropertyProof.json');
 const contractMetadata = fs.existsSync(contractMetadataPath)
-  ? JSON.parse(fs.readFileSync(contractMetadataPath, 'utf-8')) as { address?: string; expectedAddress?: string; runtimeBytecodeHash?: string }
+  ? JSON.parse(fs.readFileSync(contractMetadataPath, 'utf-8')) as {
+    address?: string;
+    expectedAddress?: string;
+    runtimeBytecodeHash?: string;
+    chainId?: number;
+  }
   : {};
 const TRUSTED_CONTRACT_ADDRESS = process.env.TRUSTED_CONTRACT_ADDRESS
   ?? contractMetadata.expectedAddress
@@ -161,8 +194,6 @@ const DOCUMENT_EVENTS_FILE = path.join(DATA_DIR, 'document-lifecycle.jsonl');
 const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
 const ACCESS_ASSIGNMENTS_FILE = path.join(DATA_DIR, 'document-access.json');
 const DATABASE_URL = process.env.DATABASE_URL;
-const NODE_ENV = process.env.NODE_ENV ?? 'development';
-const IS_PRODUCTION = isProductionRuntime(process.env.NODE_ENV, process.env.COMPOSER_DB_URL);
 const HOST = process.env.HOST
   ?? (NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 const pool = DATABASE_URL
@@ -174,6 +205,14 @@ const pool = DATABASE_URL
     })
   : null;
 
+if (IS_PRODUCTION) {
+  if (CHAIN_ID === null) throw new Error('CHAIN_ID is required in production');
+  if (!RPC_URL.startsWith('https://')) throw new Error('HTTPS RPC_URL is required in production');
+  if (!hasTrustedDeploymentConfiguration()) {
+    throw new Error('trusted contract metadata does not match the configured chain');
+  }
+}
+
 if (NODE_ENV === 'production') {
   if (!DATABASE_URL) throw new Error('DATABASE_URL is required in production');
   if (process.env.DATABASE_SSL !== 'true') throw new Error('DATABASE_SSL=true is required in production');
@@ -182,6 +221,29 @@ if (NODE_ENV === 'production') {
   }
   if (!process.env.TRUSTED_CONTRACT_ADDRESS || !process.env.TRUSTED_RUNTIME_BYTECODE_HASH) {
     throw new Error('trusted contract deployment configuration is required in production');
+  }
+  if (!TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) {
+    throw new Error('trusted contract deployment configuration is required in production');
+  }
+  if (CHAIN_ID === null) throw new Error('CHAIN_ID is required in production');
+  if (
+    !Number.isSafeInteger(contractMetadata.chainId)
+    || BigInt(contractMetadata.chainId!) !== CHAIN_ID
+    || !contractMetadata.expectedAddress
+    || !isAddress(contractMetadata.expectedAddress)
+    || !isAddress(TRUSTED_CONTRACT_ADDRESS)
+    || getAddress(contractMetadata.expectedAddress).toLowerCase()
+      !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
+    || !contractMetadata.runtimeBytecodeHash
+    || !/^0x[0-9a-f]{64}$/i.test(TRUSTED_RUNTIME_BYTECODE_HASH)
+    || contractMetadata.runtimeBytecodeHash.toLowerCase()
+      !== TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase()
+    || !CONTRACT_ADDRESS
+    || !isAddress(CONTRACT_ADDRESS)
+    || getAddress(CONTRACT_ADDRESS).toLowerCase()
+      !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
+  ) {
+    throw new Error('trusted contract metadata does not match the configured chain');
   }
   if (!RPC_URL.startsWith('https://')) throw new Error('HTTPS RPC_URL is required in production');
   if (process.env.TLS_TERMINATION !== 'reverse-proxy') {
@@ -200,6 +262,18 @@ if (NODE_ENV === 'production') {
     throw new Error('CORS_ORIGINS is required in production');
   }
 }
+
+const rpcProvider = new RateLimitedJsonRpcProvider(
+  RPC_URL,
+  RPC_MIN_INTERVAL_MS,
+  (charge, request) => {
+    if (!pool) {
+      if (IS_PRODUCTION) throw new Error('shared RPC request coordination unavailable');
+      return request();
+    }
+    return runWithPostgresRpcGate(pool, RPC_MIN_INTERVAL_MS, RPC_QUOTA_CONFIG, charge, request);
+  },
+);
 
 initializeLocalStorage({
   production: IS_PRODUCTION,
@@ -1287,22 +1361,16 @@ async function getAdminAddressStatus(address: string): Promise<AdminAddressStatu
     throw new Error('trusted contract configuration unavailable');
   }
 
-  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
-  const network = await provider.getNetwork();
-  if (network.chainId !== CHAIN_ID) throw new Error('unexpected administrator registry network');
-  if (!isAddress(CONTRACT_ADDRESS) || !isAddress(TRUSTED_CONTRACT_ADDRESS)) {
-    throw new Error('trusted contract configuration unavailable');
-  }
-  if (getAddress(CONTRACT_ADDRESS).toLowerCase() !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()) {
-    throw new Error('trusted contract configuration mismatch');
-  }
-  const code = await provider.getCode(TRUSTED_CONTRACT_ADDRESS);
-  if (!code || code === '0x') throw new Error('trusted contract bytecode unavailable');
-  if (keccak256(code).toLowerCase() !== TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase()) {
-    throw new Error('trusted contract runtime mismatch');
+  await assertExpectedRpcChain();
+  if (!await isTrustedContractAddress()) {
+    throw new Error('trusted contract verification unavailable');
   }
 
-  const contract = new Contract(CONTRACT_ADDRESS, ['function superAdmin() view returns (address)'], provider);
+  const contract = new Contract(
+    CONTRACT_ADDRESS,
+    ['function superAdmin() view returns (address)'],
+    rpcProvider,
+  );
   const superAdmin = await contract['superAdmin']();
   if (!isAddress(String(superAdmin))) throw new Error('administrator registry returned invalid address');
   return getAddress(String(superAdmin)).toLowerCase() === getAddress(address).toLowerCase()
@@ -1320,32 +1388,73 @@ async function isLawyerAddress(address: string): Promise<boolean> {
   if (NODE_ENV === 'test' && lawyerRoleVerifierForTests) {
     return lawyerRoleVerifierForTests(address);
   }
-  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return false;
-  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
-  const network = await provider.getNetwork();
-  if (network.chainId !== CHAIN_ID) return false;
-  if (!await isTrustedContractAddress(provider)) return false;
-  const contract = new Contract(CONTRACT_ADDRESS, ['function isLawyer(address) view returns (bool)'], provider);
+  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) {
+    throw new Error('trusted contract configuration unavailable');
+  }
+  await assertExpectedRpcChain();
+  if (!await isTrustedContractAddress()) {
+    throw new Error('trusted contract verification unavailable');
+  }
+  const contract = new Contract(
+    CONTRACT_ADDRESS,
+    ['function isLawyer(address) view returns (bool)'],
+    rpcProvider,
+  );
   return Boolean(await contract['isLawyer'](address));
 }
 
-async function isTrustedContractAddress(provider: JsonRpcProvider): Promise<boolean> {
+function hasTrustedDeploymentConfiguration(): boolean {
+  if (
+    CHAIN_ID === null
+    || !CONTRACT_ADDRESS
+    || !TRUSTED_CONTRACT_ADDRESS
+    || !TRUSTED_RUNTIME_BYTECODE_HASH
+    || !contractMetadata.expectedAddress
+    || !contractMetadata.runtimeBytecodeHash
+    || !/^0x[0-9a-f]{64}$/i.test(TRUSTED_RUNTIME_BYTECODE_HASH)
+    || !/^0x[0-9a-f]{64}$/i.test(contractMetadata.runtimeBytecodeHash)
+    || !Number.isSafeInteger(contractMetadata.chainId)
+    || BigInt(contractMetadata.chainId!) !== CHAIN_ID
+    || !isAddress(CONTRACT_ADDRESS)
+    || !isAddress(TRUSTED_CONTRACT_ADDRESS)
+    || !isAddress(contractMetadata.expectedAddress)
+    || getAddress(CONTRACT_ADDRESS).toLowerCase()
+      !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
+    || getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
+      !== getAddress(contractMetadata.expectedAddress).toLowerCase()
+    || TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase()
+      !== contractMetadata.runtimeBytecodeHash.toLowerCase()
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function assertExpectedRpcChain(): Promise<bigint> {
+  if (CHAIN_ID === null || !hasTrustedDeploymentConfiguration()) {
+    throw new Error('trusted chain and contract configuration unavailable');
+  }
+  return verifyRpcChainId(CHAIN_ID, () => rpcProvider.send('eth_chainId', []));
+}
+
+async function isTrustedContractAddress(): Promise<boolean> {
   if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return false;
-  if (!isAddress(CONTRACT_ADDRESS) || !isAddress(TRUSTED_CONTRACT_ADDRESS)) return false;
-  if (getAddress(CONTRACT_ADDRESS).toLowerCase() !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()) return false;
-  const code = await provider.getCode(TRUSTED_CONTRACT_ADDRESS);
+  if (!hasTrustedDeploymentConfiguration()) return false;
+  const trustedAddress = TRUSTED_CONTRACT_ADDRESS;
+  const trustedRuntimeHash = TRUSTED_RUNTIME_BYTECODE_HASH;
+  const code = await rpcProvider.getCode(trustedAddress);
   if (!code || code === '0x') return false;
-  return keccak256(code).toLowerCase() === TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase();
+  return keccak256(code).toLowerCase() === trustedRuntimeHash.toLowerCase();
 }
 
 async function getTrustedContractRead(): Promise<Contract | null> {
-  if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return null;
-  const provider = new JsonRpcProvider(RPC_URL, CHAIN_ID);
-  const network = await provider.getNetwork();
-  if (network.chainId !== CHAIN_ID) return null;
-  if (!await isTrustedContractAddress(provider)) return null;
+  if (!hasTrustedDeploymentConfiguration()) return null;
+  const contractAddress = CONTRACT_ADDRESS;
+  if (!contractAddress) return null;
+  await assertExpectedRpcChain();
+  if (!await isTrustedContractAddress()) return null;
   return new Contract(
-    CONTRACT_ADDRESS,
+    contractAddress,
     [
       'function currentOwner(string) view returns (address)',
       'function isLawyer(address) view returns (bool)',
@@ -1355,7 +1464,7 @@ async function getTrustedContractRead(): Promise<Contract | null> {
       'event PropertyAmended(string indexed propertyId,bytes32 docHash,uint256 revisionIndex,address submitter)',
       'event OwnershipTransferred(string indexed propertyId,address indexed from,address indexed to)',
     ],
-    provider,
+    rpcProvider,
   );
 }
 
@@ -1916,13 +2025,7 @@ app.post(
       if (!contract) return res.status(503).json({ error: 'property registry unavailable' });
       const provider = contract.runner?.provider as JsonRpcProvider | undefined;
       if (!provider) return res.status(503).json({ error: 'property registry unavailable' });
-      const [receipt, network] = await Promise.all([
-        provider.getTransactionReceipt(transactionHash),
-        provider.getNetwork(),
-      ]);
-      if (network.chainId !== CHAIN_ID) {
-        return res.status(409).json({ error: 'unexpected transaction network' });
-      }
+      const receipt = await provider.getTransactionReceipt(transactionHash);
       if (!receipt) return res.status(202).json({ status: 'pending', transactionHash });
       const latestBlock = await provider.getBlockNumber();
       if (receipt.blockNumber > latestBlock - PROPERTY_CONFIRMATION_DEPTH) {
@@ -2322,8 +2425,6 @@ export async function reconcilePendingPropertyTransactionsOnStartup(): Promise<v
     if (!contract) return;
     const provider = contract.runner?.provider as JsonRpcProvider | undefined;
     if (!provider) return;
-    const network = await provider.getNetwork();
-    if (network.chainId !== CHAIN_ID) return;
     let latestBlock: number;
     try {
       latestBlock = await provider.getBlockNumber();
@@ -2619,7 +2720,21 @@ async function rollbackPropertyProjectionFromBlock(client: PoolClient, firstBloc
   }
 }
 
+let propertyEventSyncInFlight = false;
+
 export async function reconcilePropertyEventsOnStartup(): Promise<void> {
+  return runWithRpcSynchronization(async () => {
+    if (propertyEventSyncInFlight) return;
+    propertyEventSyncInFlight = true;
+    try {
+      await reconcilePropertyEvents();
+    } finally {
+      propertyEventSyncInFlight = false;
+    }
+  });
+}
+
+async function reconcilePropertyEvents(): Promise<void> {
   if (!pool) return;
   const client = await pool.connect();
   try {
@@ -2640,8 +2755,6 @@ export async function reconcilePropertyEventsOnStartup(): Promise<void> {
     if (!contract) throw new Error('trusted contract unavailable');
     const provider = contract.runner?.provider as JsonRpcProvider | undefined;
     if (!provider) throw new Error('RPC provider unavailable');
-    const network = await provider.getNetwork();
-    if (network.chainId !== CHAIN_ID) throw new Error('unexpected property registry network');
     const latest = await provider.getBlockNumber();
     const savedBlock = Number(stateResult.rows[0]?.last_processed_block ?? 0);
     if (savedBlock > 0 && latest - savedBlock < PROPERTY_CONFIRMATION_DEPTH) {
@@ -2678,14 +2791,14 @@ export async function reconcilePropertyEventsOnStartup(): Promise<void> {
       ]);
       const canonicalEnd = Math.min(lastProcessed, latest);
       const canonicalGroups = canonicalEnd >= compareFrom
-        ? await Promise.all([
-          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+        ? [
+          await queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
             contract.queryFilter(contract.filters['PropertyRegistered'](), from, to)),
-          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+          await queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
             contract.queryFilter(contract.filters['PropertyAmended'](), from, to)),
-          queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
+          await queryEventsInBlockBatches(compareFrom, canonicalEnd, (from, to) =>
             contract.queryFilter(contract.filters['OwnershipTransferred'](), from, to)),
-        ])
+        ]
         : [];
       const canonicalEvents = canonicalGroups.length ? indexPropertyContractEvents(canonicalGroups) : [];
       const canonicalBlocks: PropertyBlockFingerprint[] = [];
@@ -2767,16 +2880,16 @@ export async function reconcilePropertyEventsOnStartup(): Promise<void> {
       await client.query('COMMIT');
       return;
     }
-    const end = Math.min(finalized, start + 499);
+    const end = propertySyncRunEndBlock(start, finalized);
 
-    const eventGroups = await Promise.all([
-      queryEventsInBlockBatches(start, end, (from, to) =>
+    const eventGroups = [
+      await queryEventsInBlockBatches(start, end, (from, to) =>
         contract.queryFilter(contract.filters['PropertyRegistered'](), from, to)),
-      queryEventsInBlockBatches(start, end, (from, to) =>
+      await queryEventsInBlockBatches(start, end, (from, to) =>
         contract.queryFilter(contract.filters['PropertyAmended'](), from, to)),
-      queryEventsInBlockBatches(start, end, (from, to) =>
+      await queryEventsInBlockBatches(start, end, (from, to) =>
         contract.queryFilter(contract.filters['OwnershipTransferred'](), from, to)),
-    ]);
+    ];
     const events = indexPropertyContractEvents(eventGroups);
     const historyByProperty = new Map<string, readonly PropertyChainRevision[]>();
     for (const item of events) {
@@ -5315,9 +5428,28 @@ export async function startServer(port = PORT, host = HOST): Promise<Server> {
       'utf-8',
     );
     await pool.query(migration);
+    const rpcQuotaMigration = fs.readFileSync(
+      path.join(__dirname, 'migrations', '002_backend_rpc_quota.sql'),
+      'utf-8',
+    );
+    await pool.query(rpcQuotaMigration);
     void reconcilePendingPropertyTransactionsOnStartup();
+    let syncBudgetPauseLogged = false;
     const synchronizePropertyEvents = () => {
-      void reconcilePropertyEventsOnStartup().catch((error: unknown) => {
+      void reconcilePropertyEventsOnStartup().then(() => {
+        syncBudgetPauseLogged = false;
+      }).catch((error: unknown) => {
+        if (
+          error instanceof RpcQuotaLimitError
+          && error.limit === 'synchronization-paused'
+        ) {
+          if (!syncBudgetPauseLogged) {
+            console.warn('property event synchronization paused by monthly RPC budget');
+            syncBudgetPauseLogged = true;
+          }
+          return;
+        }
+        syncBudgetPauseLogged = false;
         console.error('property event synchronization failed', formatPropertySyncError(error));
         console.error('property event synchronization failed; block progress was not advanced');
       });

@@ -6,14 +6,20 @@ const path = require('node:path');
 const configuredUrl = process.env.POSTGRES_TEST_DATABASE_URL;
 if (!configuredUrl) throw new Error('POSTGRES_TEST_DATABASE_URL must target the local test database');
 
+const configuredPort = process.env.POSTGRES_TEST_PORT || '5433';
+const testPort = Number(configuredPort);
+if (!Number.isInteger(testPort) || testPort < 1 || testPort > 65535) {
+  throw new Error('POSTGRES_TEST_PORT must be a valid TCP port');
+}
+
 const baseUrl = new URL(configuredUrl);
 if (
   !['postgres:', 'postgresql:'].includes(baseUrl.protocol)
   || baseUrl.hostname !== '127.0.0.1'
-  || baseUrl.port !== '5433'
+  || baseUrl.port !== String(testPort)
   || decodeURIComponent(baseUrl.pathname.slice(1)) !== 'propertyproof_test'
 ) {
-  throw new Error('Refusing PostgreSQL integration tests outside 127.0.0.1:5433/propertyproof_test');
+  throw new Error(`Refusing PostgreSQL integration tests outside 127.0.0.1:${testPort}/propertyproof_test`);
 }
 
 const schema = `pp_acceptance_${randomUUID().replace(/-/g, '')}`;
@@ -22,6 +28,7 @@ let schemaCreated = false;
 const backendRoot = path.resolve(__dirname, '..');
 const testFiles = [
   'test/migration.integration.test.ts',
+  'test/shared-rpc-gate.integration.test.ts',
   'test/postgres.integration.test.ts',
   'test/property-document-postgres.test.ts',
   'test/lawyer-workflow-postgres.test.ts',
@@ -51,7 +58,7 @@ async function main() {
     RPC_URL: 'http://127.0.0.1:1',
   };
   console.log(`Verified ${identity.rows[0].version}`);
-  console.log(`Database: propertyproof_test via 127.0.0.1:5433; isolated schema: ${schema}`);
+  console.log(`Database: propertyproof_test via 127.0.0.1:${testPort}; isolated schema: ${schema}`);
 
   const result = spawnSync(process.execPath, [
     '--test',

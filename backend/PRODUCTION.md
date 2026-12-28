@@ -13,6 +13,59 @@ The migration script creates `lawyer_applications` and `auth_sessions`, writes t
 timestamped backup, inserts all records transactionally, and validates the destination count.
 Existing JSON data is never deleted by the migration.
 
+The backend applies `001_round5_postgres.sql` and `002_backend_rpc_quota.sql` when it starts.
+The RPC quota table is shared by replicas using the same `DATABASE_URL`; RPC requests fail closed
+if that coordination is unavailable.
+
+## Alchemy Free RPC budget
+
+The Alchemy Free plan currently documents 30 million CUs per month, 300 CU/s throughput, and a
+separate 15 requests/second limit. Throughput is account-level and shared across Alchemy apps.
+PropertyProof defaults to a backend-only budget of 24 million reserved CUs per UTC month (20%
+below the documented monthly quota) and 30 CU/s (10% of documented throughput). The shared gate
+also spaces backend RPC request starts by at least two seconds across replicas.
+
+`RPC_MONTHLY_CU_BUDGET` can lower the monthly budget but cannot raise it above 24 million.
+`RPC_CU_PER_SECOND_BUDGET` can be set between 24 and 30 CU/s. All backend replicas must use the
+same values in a month; a mismatch fails closed. The PostgreSQL token bucket has a 240-CU burst
+capacity (the maximum method reservation, including all four retry attempts) and refills at
+30 CU/s by default. Its worst-case 10-second allowance is 540 CUs, below the documented 3,000-CU
+Free-plan rolling-window allowance.
+The request cost table follows Alchemy's published method costs:
+
+| Method | Monthly CU | Throughput CU |
+| --- | ---: | ---: |
+| `eth_chainId` | 0 | 5 |
+| `eth_blockNumber` | 10 | 10 |
+| `eth_getLogs` | 60 | 60 |
+| `eth_getCode` | 20 | 20 |
+| `eth_call` | 26 | 26 |
+| `eth_getBlockByNumber` | 20 | 20 |
+| `eth_getTransactionReceipt` | 20 | 20 |
+
+Methods without a throughput-specific figure use their published CU cost. The gate reserves up
+to four attempts for each request to cover the bounded retry policy, so its monthly counter is a
+conservative upper-bound reservation rather than actual dashboard usage. Property event
+synchronization pauses before its next reservation would exceed 80% of the configured monthly
+budget and becomes eligible again when the UTC month rolls over. Event log ranges remain limited
+to 10 blocks.
+
+The Angular production environment currently points at PublicNode, not Alchemy. Injected-wallet
+traffic uses the wallet provider. Neither frontend nor wallet traffic, nor other applications
+sharing an Alchemy account, is covered by this PostgreSQL backend budget; account-wide quota
+compliance therefore cannot be guaranteed by this backend alone.
+
+Official limits and method costs:
+
+- [Alchemy plans and pricing](https://www.alchemy.com/pricing)
+- [Alchemy throughput and retry behavior](https://www.alchemy.com/docs/reference/throughput)
+- [Alchemy compute-unit costs by method](https://www.alchemy.com/docs/reference/compute-unit-costs)
+- [Alchemy `eth_getLogs` block-range limits](https://www.alchemy.com/docs/chains/ethereum/ethereum-api-endpoints/eth-get-logs)
+
+An Alchemy API key was exposed previously. Rotate it in Alchemy, then update Prisma Composer's
+production `RPC_URL` separately. Do not copy the key into source, logs, or this document. Backend
+diagnostic formatting removes complete URLs and credential-like values from logged error messages.
+
 ## Backups
 
 - PostgreSQL: use `pg_dump --format=custom`.

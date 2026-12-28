@@ -3,4 +3,5 @@ export const environment = {
   rpcUrl: 'https://ethereum-sepolia-rpc.publicnode.com',
   backendUrl: 'https://ot67ehf5zg8qa13xuwxfa1fl.sin.prisma.build',
   chainId: 11155111n,
+  rpcMinIntervalMs: 2000,
 };
