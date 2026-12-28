@@ -13,9 +13,13 @@ The migration script creates `lawyer_applications` and `auth_sessions`, writes t
 timestamped backup, inserts all records transactionally, and validates the destination count.
 Existing JSON data is never deleted by the migration.
 
-The backend applies `001_round5_postgres.sql` and `002_backend_rpc_quota.sql` when it starts.
-The RPC quota table is shared by replicas using the same `DATABASE_URL`; RPC requests fail closed
-if that coordination is unavailable.
+At startup, the backend applies `001_round5_postgres.sql`, `002_backend_rpc_quota.sql`, and
+`003_auth_challenges.sql` in order, in one transaction protected by a PostgreSQL advisory lock.
+Concurrent replicas sharing `DATABASE_URL` wait for the migration owner and then safely reapply
+the idempotent migrations before listening. Keep the migration files in the deployed build.
+`npm run migrate` is the separate legacy JSON-data import; it does not replace startup migrations.
+The RPC quota and wallet-login challenge tables are shared by replicas using the same `DATABASE_URL`;
+authentication and RPC requests fail closed when their required database coordination is unavailable.
 
 ## Alchemy Free RPC budget
 
@@ -82,9 +86,19 @@ diagnostic formatting removes complete URLs and credential-like values from logg
 
 ## Session behavior
 
-When `DATABASE_URL` is set, bearer-token hashes are stored in `auth_sessions` and are shared across
-instances. Logout deletes only the presented token hash. Expired sessions are removed during cleanup
-and by authentication checks. JWTs/cookies are not used.
+Wallet login challenges and bearer-token hashes are stored in PostgreSQL so verification works
+across backend instances. Challenges expire after five minutes and are consumed atomically after
+signature verification; challenge persistence failure fails authentication closed. Logout deletes
+only the presented session token hash. Expired sessions are removed during cleanup and by
+authentication checks. Sessions are delivered in an HttpOnly cookie.
+
+## Health and readiness
+
+`GET /api/health` is a liveness endpoint and does not check dependencies.
+`GET /api/ready` performs bounded PostgreSQL and Object Store availability checks and returns
+`503` if either dependency is unavailable. The source does not configure Prisma Composer's
+deployment health-check path; configure and verify the platform to use `/api/ready` if readiness
+gating is required. Do not treat successful local endpoint tests as evidence of platform wiring.
 
 ## TLS reverse proxy
 

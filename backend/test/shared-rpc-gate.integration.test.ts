@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -19,10 +20,18 @@ test(
   { skip: !databaseUrl },
   async (t) => {
     assert.ok(databaseUrl);
-    const firstReplicaPool = new Pool({ connectionString: databaseUrl, max: 1 });
-    const secondReplicaPool = new Pool({ connectionString: databaseUrl, max: 1 });
+    const schemaAdminPool = new Pool({ connectionString: databaseUrl, max: 1 });
+    const quotaSchema = `rpc_quota_${randomUUID().replace(/-/g, '')}`;
+    const replicaUrl = new URL(databaseUrl);
+    replicaUrl.searchParams.set('options', `-csearch_path=${quotaSchema}`);
+    const firstReplicaPool = new Pool({ connectionString: replicaUrl.toString(), max: 1 });
+    const secondReplicaPool = new Pool({ connectionString: replicaUrl.toString(), max: 1 });
+    let quotaSchemaCreated = false;
 
     try {
+      await assertPostgres17TestTarget(schemaAdminPool);
+      await schemaAdminPool.query(`CREATE SCHEMA "${quotaSchema}"`);
+      quotaSchemaCreated = true;
       await assertPostgres17TestTarget(firstReplicaPool);
       const baseMigration = readFileSync(
         path.join(__dirname, '..', 'migrations', '001_round5_postgres.sql'),
@@ -39,17 +48,17 @@ test(
         await migrationClient.query('BEGIN');
         await migrationClient.query(quotaMigration);
         await migrationClient.query('ROLLBACK');
-        const rolledBackTable = await migrationClient.query<{ relation: string | null }>(
-          `SELECT to_regclass('backend_rpc_quota_usage')::text AS relation`,
+        const rolledBackTable = await migrationClient.query<{ exists: boolean }>(
+          `SELECT to_regclass(format('%I.%I', current_schema(), 'backend_rpc_quota_usage')) IS NOT NULL AS exists`,
         );
-        assert.equal(rolledBackTable.rows[0].relation, null);
+        assert.equal(rolledBackTable.rows[0].exists, false);
 
         await migrationClient.query(quotaMigration);
         await migrationClient.query(quotaMigration);
-        const appliedTable = await migrationClient.query<{ relation: string | null }>(
-          `SELECT to_regclass('backend_rpc_quota_usage')::text AS relation`,
+        const appliedTable = await migrationClient.query<{ exists: boolean }>(
+          `SELECT to_regclass(format('%I.%I', current_schema(), 'backend_rpc_quota_usage')) IS NOT NULL AS exists`,
         );
-        assert.equal(appliedTable.rows[0].relation, 'backend_rpc_quota_usage');
+        assert.equal(appliedTable.rows[0].exists, true);
       } finally {
         migrationClient.release();
       }
@@ -280,7 +289,17 @@ test(
         );
       });
     } finally {
-      await Promise.all([firstReplicaPool.end(), secondReplicaPool.end()]);
+      try {
+        await Promise.all([firstReplicaPool.end(), secondReplicaPool.end()]);
+      } finally {
+        try {
+          if (quotaSchemaCreated) {
+            await schemaAdminPool.query(`DROP SCHEMA "${quotaSchema}" CASCADE`);
+          }
+        } finally {
+          await schemaAdminPool.end();
+        }
+      }
     }
   },
 );
