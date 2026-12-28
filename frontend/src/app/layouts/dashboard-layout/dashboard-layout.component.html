@@ -5,6 +5,8 @@
       <span>PropertyProof</span>
     </a>
 
+    <small class="network">{{ networkLabel() }}</small>
+
     @if (isAdmin()) {
       <div class="group-label">Registrar</div>
       <a routerLink="/admin" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Overview</a>

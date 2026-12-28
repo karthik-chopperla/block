@@ -3,6 +3,7 @@ import { Router } from '@angular/router';
 import { BrowserProvider, ethers, isAddress, keccak256 } from 'ethers';
 import contractMeta from '../../assets/PropertyProof.json';
 import { environment } from '../../environments/environment';
+import { NetworkStatusService } from './network-status.service';
 
 const RPC_URL = environment.rpcUrl;
 const EXPECTED_CHAIN_ID = environment.chainId;
@@ -31,7 +32,7 @@ export function validateContractNetwork(
 ): void {
   if (chainId !== EXPECTED_CHAIN_ID) {
     throw new Error(
-      `Unsupported network (chainId ${chainId}). Switch to local chainId ${EXPECTED_CHAIN_ID}.`,
+      `Unsupported network (chainId ${chainId}). Switch to configured chainId ${EXPECTED_CHAIN_ID}.`,
     );
   }
   if (!contractCode || contractCode === '0x') {
@@ -76,6 +77,7 @@ declare global {
 @Injectable({ providedIn: 'root' })
 export class AuthService {
   private router = inject(Router, { optional: true });
+  private readonly networkStatus = inject(NetworkStatusService);
   private _email = signal<string | null>(null);
   private _address = signal<string | null>(null);
   private _signer = signal<ethers.AbstractSigner | null>(null);
@@ -85,7 +87,7 @@ export class AuthService {
   private _isLawyer = signal<boolean>(false);
   private _isAdmin = signal<boolean>(false);
   private _hasPendingLawyerApp = signal<boolean>(false);
-  private provider: ethers.Provider = new ethers.JsonRpcProvider(RPC_URL);
+  private provider: ethers.Provider = this.networkStatus.provider;
   private _initialization: Promise<void> = Promise.resolve();
   private walletRestoreInFlight: Promise<void> | null = null;
   private restoreGeneration = 0;
@@ -264,6 +266,10 @@ export class AuthService {
       if (!BACKEND_URL.startsWith('https://') || BACKEND_URL.includes('example.invalid')) {
         throw new Error('Production API configuration is missing or insecure.');
       }
+    }
+    const configuredNetwork = await this.networkStatus.refresh();
+    if (configuredNetwork.kind !== 'verified') {
+      throw new Error('Configured RPC network and trusted contract could not be verified.');
     }
     const network = await provider.getNetwork();
     const address = (contractMeta as any).address as string;
