@@ -28,6 +28,7 @@ let schemaCreated = false;
 const backendRoot = path.resolve(__dirname, '..');
 const testFiles = [
   'test/migration.integration.test.ts',
+  'test/postgres-advisory-lock.integration.test.ts',
   'test/shared-rpc-gate.integration.test.ts',
   'test/postgres.integration.test.ts',
   'test/property-document-postgres.test.ts',

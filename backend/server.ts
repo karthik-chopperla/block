@@ -10,6 +10,10 @@ import type { Server } from 'http';
 import { Contract, getAddress, JsonRpcProvider, isAddress, keccak256, verifyMessage } from 'ethers';
 import { RateLimitedJsonRpcProvider } from './rate-limited-json-rpc-provider';
 import { runWithPostgresRpcGate } from './shared-rpc-gate';
+import {
+  STARTUP_PROPERTY_TRANSACTION_RECONCILIATION_LOCK,
+  withPostgresAdvisoryTransactionLock,
+} from './postgres-advisory-lock';
 import { verifyRpcChainId } from './network-identity';
 import {
   parseRpcQuotaConfig,
@@ -2401,6 +2405,22 @@ app.get(
 );
 
 export async function reconcilePendingPropertyTransactionsOnStartup(): Promise<void> {
+  return runWithRpcSynchronization(async () => {
+    if (!pool) return;
+    try {
+      await withPostgresAdvisoryTransactionLock(
+        pool,
+        STARTUP_PROPERTY_TRANSACTION_RECONCILIATION_LOCK,
+        reconcilePendingPropertyTransactions,
+      );
+    } catch (error) {
+      const details = formatPropertySyncError(error);
+      console.error(`Pending property transaction reconciliation skipped: ${details.message}`);
+    }
+  });
+}
+
+async function reconcilePendingPropertyTransactions(): Promise<void> {
   if (!pool) return;
   let pending: Array<{
     transaction_hash: string;
@@ -5232,7 +5252,7 @@ app.post('/api/lawyer-applications', requireSession, async (req: Request, res: R
     });
     res.status(result.status).json(result.value);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : 'application write failed');
+    console.error(formatPropertySyncError(error).message);
     res.status(500).json({ error: 'could not persist application' });
   }
 });
@@ -5259,7 +5279,7 @@ app.post('/api/lawyer-applications/:id/mark-approved', requireSession, requireAd
     }, session.address);
     res.status(result.status).json(result.value);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : 'application approval failed');
+    console.error(formatPropertySyncError(error).message);
     res.status(503).json({ error: 'could not verify or persist application approval' });
   }
 });
@@ -5289,7 +5309,7 @@ app.post('/api/lawyer-applications/:id/mark-rejected', requireSession, requireAd
     }, session.address);
     res.status(result.status).json(result.value);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : 'application rejection failed');
+    console.error(formatPropertySyncError(error).message);
     res.status(500).json({ error: 'could not persist application rejection' });
   }
 });
@@ -5327,7 +5347,7 @@ app.use((_req, res) => {
 });
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error(error instanceof Error ? error.message : 'unknown server error');
+  console.error(formatPropertySyncError(error).message);
   res.status(500).json({ error: 'internal server error' });
 });
 
@@ -5351,12 +5371,15 @@ export function formatPropertySyncError(error: unknown): {
     };
   }
 
-  const code = 'code' in error && error.code !== undefined
+  const rawCode = 'code' in error && error.code !== undefined
     ? String(error.code)
     : undefined;
+  const code = rawCode && /^[A-Z0-9_-]{1,32}$/i.test(rawCode) ? rawCode : undefined;
   const message = error.message
-    .replace(/(?:postgres(?:ql)?|https?):\/\/[^\s]+/gi, '[REDACTED_URL]')
-    .replace(/(?:password|secret|token|privateKey|DATABASE_URL|RPC_URL|PRIVATE[_-]?KEY|BEARER|AUTHORIZATION)\s*[=:]\s*[^\s]+/gi, '[REDACTED_CREDENTIAL]')
+    .replace(/(?:[a-z][a-z0-9+.-]*):\/\/[^\s"'<>]+/gi, '[REDACTED_URL]')
+    .replace(/\b(?:proxy-)?authorization\s*[:=]\s*bearer\s+\S+/gi, '[REDACTED_CREDENTIAL]')
+    .replace(/\bbearer\s+\S+/gi, 'Bearer [REDACTED_CREDENTIAL]')
+    .replace(/(?:password|secret|token|api[_-]?key|private[_-]?key|DATABASE_URL|RPC_URL|BEARER|AUTHORIZATION)\s*[=:]\s*["']?[^\s"',;<>]+/gi, '[REDACTED_CREDENTIAL]')
     .replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, '[REDACTED_SECRET]');
 
   return { name: error.name, code, message };

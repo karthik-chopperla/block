@@ -406,16 +406,46 @@ test('reverse proxy trust is enabled only for production TLS reverse proxy mode'
 
 test('property synchronization diagnostics include safe name code and message', () => {
   const error = Object.assign(
-    new Error('RPC https://example.invalid/rpc failed; DATABASE_URL=postgresql://user:secret@example.invalid/db; privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
+    new Error(
+      'RPC https://eth-sepolia.g.alchemy.com/v2/fake_test_key failed; '
+      + 'RPC_URL=https://eth-sepolia.g.alchemy.com/v2/fake_test_key; '
+      + 'DATABASE_URL=postgresql://user:secret@example.invalid/db; '
+      + 'apiKey=fake_test_key; '
+      + 'privateKey=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    ),
     { code: 'CALL_EXCEPTION' },
   );
   const details = formatPropertySyncError(error);
   assert.equal(details.name, 'Error');
   assert.equal(details.code, 'CALL_EXCEPTION');
   assert.doesNotMatch(details.message, /https?:\/\//i);
+  assert.doesNotMatch(details.message, /eth-sepolia\.g\.alchemy\.com|fake_test_key/i);
   assert.doesNotMatch(details.message, /postgres(?:ql)?:\/\//i);
   assert.doesNotMatch(details.message, /DATABASE_URL\s*=|RPC_URL\s*=|PRIVATE[_-]?KEY|privateKey\s*=|BEARER|AUTHORIZATION/i);
   assert.doesNotMatch(details.message, /\b(?:0x)?[0-9a-fA-F]{64}\b/);
+});
+
+test('property synchronization diagnostics redact complete authorization bearer values', () => {
+  const authorizationToken = 'authorization-token-secret';
+  const proxyAuthorizationToken = 'proxy-authorization-token-secret';
+  const standaloneToken = 'standalone-bearer-token-secret';
+  const error = new Error(
+    `Authorization:\t bEaReR \t${authorizationToken}; `
+    + `pRoXy-AuThOrIzAtIoN :\r\n Bearer ${proxyAuthorizationToken}; `
+    + `upstream returned BEARER\n${standaloneToken}`,
+  );
+
+  const details = formatPropertySyncError(error);
+
+  assert.match(details.message, /upstream returned/i);
+  assert.doesNotMatch(
+    details.message,
+    new RegExp(
+      `${authorizationToken}|${proxyAuthorizationToken}|${standaloneToken}`,
+      'i',
+    ),
+  );
+  assert.doesNotMatch(details.message, /authorization-token-secret|proxy-authorization-token-secret/i);
 });
 
 test('admin RPC failure fails closed without citizen fallback', async () => {
