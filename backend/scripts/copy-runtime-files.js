@@ -30,6 +30,11 @@ copyAndVerify(
   path.join(distDirectory, 'migrations', '002_backend_rpc_quota.sql'),
 );
 
+copyAndVerify(
+  path.join(backendDirectory, 'migrations', '003_auth_challenges.sql'),
+  path.join(distDirectory, 'migrations', '003_auth_challenges.sql'),
+);
+
 const composerEntrypoint = path.join(distDirectory, 'composer-entry.js');
 if (!fs.existsSync(composerEntrypoint)) {
   throw new Error(`Build artifact is missing Composer entrypoint: ${composerEntrypoint}`);

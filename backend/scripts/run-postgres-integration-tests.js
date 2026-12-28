@@ -27,6 +27,7 @@ const pool = new Pool({ connectionString: configuredUrl, max: 1, connectionTimeo
 let schemaCreated = false;
 const backendRoot = path.resolve(__dirname, '..');
 const testFiles = [
+  'test/auth-challenges.integration.test.ts',
   'test/migration.integration.test.ts',
   'test/postgres-advisory-lock.integration.test.ts',
   'test/shared-rpc-gate.integration.test.ts',

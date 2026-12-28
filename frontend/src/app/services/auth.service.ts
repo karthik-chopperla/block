@@ -92,6 +92,7 @@ export class AuthService {
   private walletRestoreInFlight: Promise<void> | null = null;
   private restoreGeneration = 0;
   private autoRestoreEnabled = true;
+  private pendingWalletChange = false;
 
   readonly email = this._email.asReadonly();
   readonly error = this._error.asReadonly();
@@ -124,8 +125,23 @@ export class AuthService {
     this._initialization = this.scheduleSessionRestore();
     if (ethereum?.on) {
       ethereum.on('accountsChanged', (accounts: unknown) => {
-        if (!Array.isArray(accounts) || accounts.length === 0) {
+        if (
+          !Array.isArray(accounts)
+          || accounts.length === 0
+          || typeof accounts[0] !== 'string'
+          || !isAddress(accounts[0])
+        ) {
           this.logout();
+          return;
+        }
+        const nextAddress = ethers.getAddress(accounts[0]).toLowerCase();
+        const currentAddress = this._address();
+        if (
+          this._sessionAuthenticated()
+          && currentAddress
+          && currentAddress.toLowerCase() !== nextAddress
+        ) {
+          void this.restoreAfterWalletSwitch();
           return;
         }
         void this.scheduleSessionRestore();
@@ -162,12 +178,42 @@ export class AuthService {
     }
   }
 
+  private async restoreAfterWalletSwitch(): Promise<void> {
+    this.restoreGeneration += 1;
+    this.autoRestoreEnabled = false;
+    this.pendingWalletChange = true;
+    this.clearLocalSession();
+    this._error.set(null);
+    const generation = this.restoreGeneration;
+    const previousRestore = this.walletRestoreInFlight;
+    const restore = (async () => {
+      if (!await this.revokeCookieSession()) {
+        if (this.isCurrentRestore(generation)) {
+          this._error.set('The previous wallet session could not be revoked.');
+          this.failPendingWalletChange();
+        }
+        return;
+      }
+      if (previousRestore) await previousRestore.catch(() => undefined);
+      if (!this.isCurrentRestore(generation)) return;
+      if (this.walletRestoreInFlight === previousRestore) {
+        this.walletRestoreInFlight = null;
+      }
+      this.autoRestoreEnabled = true;
+      await this.scheduleSessionRestore();
+    })();
+    this._initialization = restore;
+    await restore;
+  }
+
   private async restoreSession(generation: number): Promise<void> {
     let session: BackendSession | null;
+    let previousSessionRevoked = false;
     try {
       session = await this.probeBackendSession();
     } catch (error) {
       if (this.isCurrentRestore(generation)) {
+        if (this.pendingWalletChange) this.failPendingWalletChange();
         this._error.set(this.errorMessage(error, 'Could not restore the server session.'));
       }
       return;
@@ -198,7 +244,8 @@ export class AuthService {
       accounts = await browserProvider.send('eth_accounts', []);
     } catch (error) {
       if (this.isCurrentRestore(generation)) {
-        if (session) this.acceptSession(session, this._signer(), null);
+        if (this.pendingWalletChange) this.failPendingWalletChange();
+        else if (session) this.acceptSession(session, this._signer(), null);
         this._error.set(this.errorMessage(error, 'Wallet is unavailable; restored access is read-only.'));
       }
       return;
@@ -209,14 +256,22 @@ export class AuthService {
       ? ethers.getAddress(accounts[0]).toLowerCase()
       : null;
     if (!walletAddress) {
-      if (session) this.acceptSession(session, this._signer(), null);
+      if (this.pendingWalletChange) this.failPendingWalletChange();
+      else if (session) this.acceptSession(session, this._signer(), null);
       return;
     }
 
     if (session && session.address.toLowerCase() !== walletAddress) {
-      await this.revokeCookieSession();
+      this.clearLocalSession();
+      const revoked = await this.revokeCookieSession();
       if (!this.isCurrentRestore(generation)) return;
+      if (!revoked) {
+        this._error.set('The previous wallet session could not be revoked.');
+        this.failPendingWalletChange();
+        return;
+      }
       session = null;
+      previousSessionRevoked = true;
     }
 
     let signer: ethers.AbstractSigner;
@@ -226,6 +281,9 @@ export class AuthService {
     } catch (error) {
       if (this.isCurrentRestore(generation)) {
         if (session) this.acceptSession(session, null, null);
+        else if (previousSessionRevoked || this.pendingWalletChange) {
+          this.failPendingWalletChange();
+        }
         this._error.set(this.errorMessage(error, 'Wallet is locked or on an unsupported network.'));
       }
       return;
@@ -250,6 +308,7 @@ export class AuthService {
       if (this.isCurrentRestore(generation)) {
         this.clearLocalSession();
         this._error.set(this.errorMessage(error, 'Wallet authentication could not be restored.'));
+        if (previousSessionRevoked || this.pendingWalletChange) this.failPendingWalletChange();
       }
     }
   }
@@ -366,6 +425,7 @@ export class AuthService {
   logout(): void {
     this.restoreGeneration += 1;
     this.autoRestoreEnabled = false;
+    this.pendingWalletChange = false;
     this.clearLocalSession();
     this._error.set(null);
     void this.revokeCookieSession();
@@ -481,6 +541,7 @@ export class AuthService {
     signer: ethers.AbstractSigner | null,
     email: string | null,
   ): void {
+    this.pendingWalletChange = false;
     this._sessionAuthenticated.set(true);
     this._address.set(session.address);
     this._email.set(email ?? session.address);
@@ -504,6 +565,7 @@ export class AuthService {
   private clearLocalSession(): void {
     this._sessionAuthenticated.set(false);
     this._signer.set(null);
+    this.provider = this.networkStatus.provider;
     this._address.set(null);
     this._email.set(null);
     if (typeof window !== 'undefined') {
@@ -518,15 +580,23 @@ export class AuthService {
     this._hasPendingLawyerApp.set(false);
   }
 
+  private failPendingWalletChange(): void {
+    this.pendingWalletChange = false;
+    this.clearLocalSession();
+    void this.router?.navigateByUrl('/login');
+  }
+
   private invalidateSession(): void {
     this.restoreGeneration += 1;
     this.autoRestoreEnabled = false;
+    this.pendingWalletChange = false;
     this.clearLocalSession();
   }
 
   private async startExplicitAuthentication(): Promise<number> {
     this.restoreGeneration += 1;
     this.autoRestoreEnabled = false;
+    this.pendingWalletChange = false;
     this.clearLocalSession();
     this._error.set(null);
     await this.revokeCookieSession();
@@ -537,11 +607,16 @@ export class AuthService {
     return this.restoreGeneration === generation;
   }
 
-  private async revokeCookieSession(): Promise<void> {
-    await fetch(`${BACKEND_URL}/api/auth/logout`, {
-      method: 'POST',
-      credentials: 'include',
-    }).catch(() => undefined);
+  private async revokeCookieSession(): Promise<boolean> {
+    try {
+      const response = await fetch(`${BACKEND_URL}/api/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
   }
 
   private errorMessage(error: unknown, fallback: string): string {

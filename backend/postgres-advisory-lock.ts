@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 
 export const STARTUP_PROPERTY_TRANSACTION_RECONCILIATION_LOCK =
   'property_transaction_startup_reconciliation';
@@ -6,7 +6,7 @@ export const STARTUP_PROPERTY_TRANSACTION_RECONCILIATION_LOCK =
 export async function withPostgresAdvisoryTransactionLock<T>(
   pool: Pick<Pool, 'connect'>,
   lockName: string,
-  operation: () => Promise<T>,
+  operation: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
   const client = await pool.connect();
   let transactionStarted = false;
@@ -22,7 +22,7 @@ export async function withPostgresAdvisoryTransactionLock<T>(
     );
     lockAcquired = true;
 
-    const result = await operation();
+    const result = await operation(client);
     await client.query('COMMIT');
     transactionStarted = false;
     return result;

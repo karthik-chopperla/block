@@ -154,7 +154,12 @@ before(async () => {
     path.join(__dirname, '..', 'migrations', '001_round5_postgres.sql'),
     'utf8',
   );
+  const authChallengeMigration = readFileSync(
+    path.join(__dirname, '..', 'migrations', '003_auth_challenges.sql'),
+    'utf8',
+  );
   await pool.query(migration);
+  await pool.query(authChallengeMigration);
 
   const admin = Wallet.createRandom();
   const citizen = Wallet.createRandom();

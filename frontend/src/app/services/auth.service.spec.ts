@@ -122,7 +122,7 @@ describe('AuthService cookie session restoration', () => {
     expect(auth.error()).toContain('expired or was revoked');
   });
 
-  it('invalidates the prior server identity when the connected wallet changes', async () => {
+  it('clears the prior identity and routes away when a switched wallet fails network validation', async () => {
     const addressA = '0x0000000000000000000000000000000000000042';
     const addressB = '0x0000000000000000000000000000000000000043';
     let activeAddress = addressA;
@@ -137,7 +137,7 @@ describe('AuthService cookie session restoration', () => {
       on: (event, listener) => listeners.set(event, listener),
     };
     const fetchSpy = jasmine.createSpy('fetch').and.callFake(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/auth/session')) return sessionResponse('citizen', addressA);
+      if (String(input).endsWith('/api/auth/session')) return sessionResponse('admin', addressA);
       return new Response(JSON.stringify({ loggedOut: true }), { status: 200 });
     });
     window.fetch = fetchSpy as typeof fetch;
@@ -148,12 +148,61 @@ describe('AuthService cookie session restoration', () => {
 
     await auth.initialization;
     expect(auth.isLoggedIn()).toBeTrue();
+    expect(auth.isAdmin()).toBeTrue();
+    routerStub.navigateByUrl.calls.reset();
 
     activeAddress = addressB;
     listeners.get('accountsChanged')?.([addressB]);
     await auth.initialization;
 
     expect(auth.isLoggedIn()).toBeFalse();
+    expect(auth.address()).toBeNull();
+    expect(auth.email()).toBeNull();
+    expect(auth.role()).toBe('citizen');
+    expect(auth.isAdmin()).toBeFalse();
+    expect(auth.isLawyer()).toBeFalse();
+    expect(auth.hasPendingLawyerApp()).toBeFalse();
+    expect(auth.hasSigner()).toBeFalse();
+    expect(routerStub.navigateByUrl).toHaveBeenCalledWith('/login');
     expect(fetchSpy.calls.allArgs().some(([input]) => String(input).endsWith('/api/auth/logout'))).toBeTrue();
+  });
+
+  it('preserves a matching session when a later session probe has a transient failure', async () => {
+    const address = '0x0000000000000000000000000000000000000042';
+    const listeners = new Map<string, (...args: any[]) => void>();
+    window.ethereum = {
+      request: async ({ method }) => {
+        if (method === 'eth_accounts') return [address];
+        if (method === 'eth_chainId') return '0x1';
+        if (method === 'eth_getCode') return '0x';
+        throw new Error(`unexpected wallet method ${method}`);
+      },
+      on: (event, listener) => listeners.set(event, listener),
+    };
+    let sessionProbeCount = 0;
+    const fetchSpy = jasmine.createSpy('fetch').and.callFake(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/auth/session')) {
+        sessionProbeCount += 1;
+        if (sessionProbeCount > 1) throw new Error('temporary backend failure');
+        return sessionResponse('admin', address);
+      }
+      return new Response(JSON.stringify({ loggedOut: true }), { status: 200 });
+    });
+    window.fetch = fetchSpy as typeof fetch;
+    await TestBed.configureTestingModule({
+      providers: [AuthService, { provide: Router, useValue: routerStub }],
+    }).compileComponents();
+    const auth = TestBed.inject(AuthService);
+
+    await auth.initialization;
+    expect(auth.isLoggedIn()).toBeTrue();
+    expect(auth.isAdmin()).toBeTrue();
+
+    listeners.get('accountsChanged')?.([address]);
+    await auth.initialization;
+
+    expect(auth.isLoggedIn()).toBeTrue();
+    expect(auth.address()).toBe(address);
+    expect(auth.isAdmin()).toBeTrue();
   });
 });

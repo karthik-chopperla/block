@@ -23,6 +23,12 @@ import {
 import { z } from 'zod';
 import { Pool, PoolClient } from 'pg';
 import { Readable } from 'stream';
+import { applyBackendMigrations } from './database-migrations';
+import {
+  AuthChallenge,
+  AuthChallengeStore,
+  createPostgresAuthChallengeStore,
+} from './auth-challenges';
 import { initializeLocalStorage, isProductionRuntime } from './local-storage';
 import {
   ComposerS3Binding,
@@ -208,6 +214,9 @@ const pool = DATABASE_URL
         : false,
     })
   : null;
+const postgresAuthChallengeStore = pool
+  ? createPostgresAuthChallengeStore(pool)
+  : null;
 
 if (IS_PRODUCTION) {
   if (CHAIN_ID === null) throw new Error('CHAIN_ID is required in production');
@@ -355,6 +364,7 @@ let adminRoleVerifierForTests: ((address: string) => Promise<boolean | 'verified
 let lawyerRoleVerifierForTests: ((address: string) => Promise<boolean>) | null = null;
 let readAppsDatabaseVerifierForTests: (() => Promise<LawyerApp[]>) | null = null;
 let persistSessionForTests: ((tokenHash: string, address: string, expiresAt: number) => Promise<void>) | null = null;
+let authChallengeStoreForTests: AuthChallengeStore | null = null;
 let documentObjectStore: PrivateDocumentObjectStore | null = null;
 
 if (NODE_ENV === 'test') {
@@ -454,6 +464,17 @@ export function configureSessionPersistenceForTests(
   };
 }
 
+export function configureAuthChallengeStoreForTests(
+  store: AuthChallengeStore,
+): () => void {
+  if (NODE_ENV !== 'test') throw new Error('test challenge storage is only available in tests');
+  const previousStore = authChallengeStoreForTests;
+  authChallengeStoreForTests = store;
+  return () => {
+    authChallengeStoreForTests = previousStore;
+  };
+}
+
 export async function closePostgresPoolForTests(): Promise<void> {
   if (NODE_ENV !== 'test') throw new Error('test database shutdown is only available in tests');
   await pool?.end();
@@ -469,8 +490,13 @@ interface ApplicationsMutationResult<T> {
   status: number;
 }
 
-const challengeStore = new Map<string, { nonce: string; expiresAt: number }>();
 const sessionStore = new Map<string, Session>();
+
+function getAuthChallengeStore(): AuthChallengeStore {
+  if (authChallengeStoreForTests) return authChallengeStoreForTests;
+  if (postgresAuthChallengeStore) return postgresAuthChallengeStore;
+  throw new Error('shared authentication challenge storage unavailable');
+}
 
 function tokenHash(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -1785,7 +1811,7 @@ const challengeSchema = z.object({
   address: z.string().min(1).max(42),
 });
 
-app.post('/api/auth/challenge', authLimiter, (req: Request, res: Response) => {
+app.post('/api/auth/challenge', authLimiter, async (req: Request, res: Response) => {
   const parsed = challengeSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'invalid wallet address' });
 
@@ -1797,7 +1823,13 @@ app.post('/api/auth/challenge', authLimiter, (req: Request, res: Response) => {
   }
 
   const nonce = crypto.randomBytes(32).toString('hex');
-  challengeStore.set(address, { nonce, expiresAt: Date.now() + 5 * 60 * 1000 });
+  try {
+    await getAuthChallengeStore().create(address, nonce, 5 * 60 * 1000);
+  } catch (error) {
+    console.error('authentication challenge persistence failed', formatSessionStorageError(error));
+    res.status(503).json({ error: 'authentication challenge storage unavailable' });
+    return;
+  }
   res.json({ address, nonce, message: `PropertyProof login nonce: ${nonce}` });
 });
 
@@ -1817,9 +1849,15 @@ app.post('/api/auth/verify', authLimiter, async (req: Request, res: Response) =>
     return res.status(400).json({ error: 'invalid wallet address' });
   }
 
-  const challenge = challengeStore.get(address);
-  if (!challenge || challenge.expiresAt < Date.now()) {
-    if (challenge) challengeStore.delete(address);
+  let challenge: AuthChallenge | null;
+  try {
+    challenge = await getAuthChallengeStore().get(address);
+  } catch (error) {
+    console.error('authentication challenge lookup failed', formatSessionStorageError(error));
+    res.status(503).json({ error: 'authentication challenge storage unavailable' });
+    return;
+  }
+  if (!challenge) {
     return res.status(401).json({ error: 'challenge expired or missing' });
   }
 
@@ -1831,7 +1869,15 @@ app.post('/api/auth/verify', authLimiter, async (req: Request, res: Response) =>
   }
   if (signer !== address) return res.status(401).json({ error: 'signature does not match address' });
 
-  challengeStore.delete(address);
+  try {
+    if (!await getAuthChallengeStore().consume(address, challenge.nonce)) {
+      return res.status(401).json({ error: 'challenge expired or missing' });
+    }
+  } catch (error) {
+    console.error('authentication challenge consumption failed', formatSessionStorageError(error));
+    res.status(503).json({ error: 'authentication challenge storage unavailable' });
+    return;
+  }
   const token = crypto.randomBytes(32).toString('base64url');
   const expiresAt = Date.now() + 60 * 60 * 1000;
   try {
@@ -5446,16 +5492,7 @@ export function formatSessionStorageError(error: unknown): {
 
 export async function startServer(port = PORT, host = HOST): Promise<Server> {
   if (pool) {
-    const migration = fs.readFileSync(
-      path.join(__dirname, 'migrations', '001_round5_postgres.sql'),
-      'utf-8',
-    );
-    await pool.query(migration);
-    const rpcQuotaMigration = fs.readFileSync(
-      path.join(__dirname, 'migrations', '002_backend_rpc_quota.sql'),
-      'utf-8',
-    );
-    await pool.query(rpcQuotaMigration);
+    await applyBackendMigrations(pool, path.join(__dirname, 'migrations'));
     void reconcilePendingPropertyTransactionsOnStartup();
     let syncBudgetPauseLogged = false;
     const synchronizePropertyEvents = () => {
