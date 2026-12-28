@@ -11,6 +11,7 @@ export interface PrivateDocumentObjectStore {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   get(key: string): Promise<Readable | null>;
   delete(key: string): Promise<void>;
+  checkAvailability(timeoutMs?: number): Promise<void>;
   list(
     prefix: string,
     continuationToken?: string,
@@ -35,7 +36,7 @@ interface S3ClientConfig {
 }
 
 interface S3ClientLike {
-  send(command: object): Promise<unknown>;
+  send(command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 }
 
 interface AwsS3Sdk {
@@ -48,6 +49,7 @@ interface AwsS3Sdk {
   }) => object;
   GetObjectCommand: new (input: { Bucket: string; Key: string }) => object;
   DeleteObjectCommand: new (input: { Bucket: string; Key: string }) => object;
+  HeadBucketCommand: new (input: { Bucket: string }) => object;
   ListObjectsV2Command: new (input: {
     Bucket: string;
     Prefix: string;
@@ -145,6 +147,30 @@ export function createS3DocumentObjectStore(
         Bucket: binding.bucket,
         Key: key,
       }));
+    },
+    async checkAvailability(timeoutMs = 2_000) {
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10_000) {
+        throw new Error('invalid Object Store readiness timeout');
+      }
+      const controller = new AbortController();
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => {
+          controller.abort();
+          reject(new Error('Object Store availability check timed out'));
+        }, timeoutMs);
+      });
+      try {
+        await Promise.race([
+          client.send(
+            new awsSdk.HeadBucketCommand({ Bucket: binding.bucket }),
+            { abortSignal: controller.signal },
+          ),
+          timeoutPromise,
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
     },
     async list(prefix, continuationToken, maxKeys = 1000, startAfter) {
       if (!Number.isInteger(maxKeys) || maxKeys < 1 || maxKeys > 1000) {

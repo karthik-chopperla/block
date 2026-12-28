@@ -1803,8 +1803,50 @@ const authLimiter = rateLimit({
 });
 app.use('/api', apiLimiter);
 
+const READINESS_DEPENDENCY_TIMEOUT_MS = 2_000;
+
+function withReadinessTimeout<T>(check: Promise<T>): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(
+      () => reject(new Error('readiness dependency check timed out')),
+      READINESS_DEPENDENCY_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([check, timeoutPromise]).finally(() => {
+    if (timeout) clearTimeout(timeout);
+  });
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'property-proof-backend' });
+});
+
+app.get('/api/ready', async (_req, res) => {
+  if (!pool || !documentObjectStore) {
+    res.status(503).json({ ready: false, service: 'property-proof-backend' });
+    return;
+  }
+
+  try {
+    await withReadinessTimeout(pool.query('SELECT 1'));
+  } catch (error) {
+    console.warn('backend database readiness check failed', formatSessionStorageError(error));
+    res.status(503).json({ ready: false, service: 'property-proof-backend' });
+    return;
+  }
+
+  try {
+    await withReadinessTimeout(
+      documentObjectStore.checkAvailability(READINESS_DEPENDENCY_TIMEOUT_MS),
+    );
+  } catch (error) {
+    console.warn('backend object store readiness check failed', formatSessionStorageError(error));
+    res.status(503).json({ ready: false, service: 'property-proof-backend' });
+    return;
+  }
+
+  res.json({ ready: true, service: 'property-proof-backend' });
 });
 
 const challengeSchema = z.object({
