@@ -17,6 +17,7 @@ import {
 import { verifyRpcChainId } from './network-identity';
 import {
   parseRpcQuotaConfig,
+  RpcRequestCharge,
   RpcQuotaLimitError,
   runWithRpcSynchronization,
 } from './rpc-quota';
@@ -202,11 +203,17 @@ const DOCUMENT_EVENTS_FILE = path.join(DATA_DIR, 'document-lifecycle.jsonl');
 const OWNERSHIP_FILE = path.join(DATA_DIR, 'ownership-sync.json');
 const ACCESS_ASSIGNMENTS_FILE = path.join(DATA_DIR, 'document-access.json');
 const DATABASE_URL = process.env.DATABASE_URL;
+const POSTGRES_CONNECTION_TIMEOUT_MS = 5_000;
+const POSTGRES_STATEMENT_TIMEOUT_MS = 15_000;
+const AUTH_ROLE_RPC_TIMEOUT_MS = 5_000;
+const AUTH_SESSION_ROLE_LOOKUP_TIMEOUT_MS = 35_000;
 const HOST = process.env.HOST
   ?? (NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
 const pool = DATABASE_URL
   ? new Pool({
       connectionString: DATABASE_URL,
+      connectionTimeoutMillis: POSTGRES_CONNECTION_TIMEOUT_MS,
+      statement_timeout: POSTGRES_STATEMENT_TIMEOUT_MS,
       ssl: process.env.DATABASE_SSL === 'true'
         ? { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
         : false,
@@ -274,16 +281,28 @@ if (NODE_ENV === 'production') {
   }
 }
 
+const sharedRpcRequestGate = <T>(
+  charge: RpcRequestCharge,
+  request: () => Promise<T>,
+): Promise<T> => {
+  if (!pool) {
+    if (IS_PRODUCTION) throw new Error('shared RPC request coordination unavailable');
+    return request();
+  }
+  return runWithPostgresRpcGate(pool, RPC_MIN_INTERVAL_MS, RPC_QUOTA_CONFIG, charge, request);
+};
 const rpcProvider = new RateLimitedJsonRpcProvider(
   RPC_URL,
   RPC_MIN_INTERVAL_MS,
-  (charge, request) => {
-    if (!pool) {
-      if (IS_PRODUCTION) throw new Error('shared RPC request coordination unavailable');
-      return request();
-    }
-    return runWithPostgresRpcGate(pool, RPC_MIN_INTERVAL_MS, RPC_QUOTA_CONFIG, charge, request);
-  },
+  sharedRpcRequestGate,
+);
+// Role checks explicitly verify eth_chainId before contract access.
+const authRoleRpcProvider = new RateLimitedJsonRpcProvider(
+  RPC_URL,
+  RPC_MIN_INTERVAL_MS,
+  sharedRpcRequestGate,
+  CHAIN_ID ?? 31337n,
+  AUTH_ROLE_RPC_TIMEOUT_MS,
 );
 
 initializeLocalStorage({
@@ -364,6 +383,7 @@ let readAppsDatabaseVerifierForTests: (() => Promise<LawyerApp[]>) | null = null
 let persistSessionForTests: ((tokenHash: string, address: string, expiresAt: number) => Promise<void>) | null = null;
 let authChallengeStoreForTests: AuthChallengeStore | null = null;
 let documentObjectStore: PrivateDocumentObjectStore | null = null;
+let sessionRoleLookupTimeoutOverrideForTests: number | null = null;
 
 if (NODE_ENV === 'test') {
   const testEndpoint = process.env.OBJECT_STORE_TEST_ENDPOINT;
@@ -448,6 +468,18 @@ export function configureRoleLookupForTests(
     adminRoleVerifierForTests = previousAdmin;
     lawyerRoleVerifierForTests = previousLawyer;
     readAppsDatabaseVerifierForTests = previousApplications;
+  };
+}
+
+export function configureSessionRoleLookupTimeoutForTests(timeoutMs: number): () => void {
+  if (NODE_ENV !== 'test') throw new Error('test role timeout configuration is only available in tests');
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+    throw new Error('invalid test role lookup timeout');
+  }
+  const previousTimeout = sessionRoleLookupTimeoutOverrideForTests;
+  sessionRoleLookupTimeoutOverrideForTests = timeoutMs;
+  return () => {
+    sessionRoleLookupTimeoutOverrideForTests = previousTimeout;
   };
 }
 
@@ -1346,7 +1378,8 @@ async function requireSession(req: Request, res: Response, next: NextFunction): 
   let session: Session | undefined;
   try {
     session = token ? await getSession(token) : undefined;
-  } catch {
+  } catch (error) {
+    console.error('authentication session lookup failed', formatSessionStorageError(error));
     res.status(503).json({ error: 'session storage unavailable' });
     return;
   }
@@ -1389,15 +1422,15 @@ async function getAdminAddressStatus(address: string): Promise<AdminAddressStatu
     throw new Error('trusted contract configuration unavailable');
   }
 
-  await assertExpectedRpcChain();
-  if (!await isTrustedContractAddress()) {
+  await assertExpectedRpcChain(authRoleRpcProvider);
+  if (!await isTrustedContractAddress(authRoleRpcProvider)) {
     throw new Error('trusted contract verification unavailable');
   }
 
   const contract = new Contract(
     CONTRACT_ADDRESS,
     ['function superAdmin() view returns (address)'],
-    rpcProvider,
+    authRoleRpcProvider,
   );
   const superAdmin = await contract['superAdmin']();
   if (!isAddress(String(superAdmin))) throw new Error('administrator registry returned invalid address');
@@ -1419,14 +1452,14 @@ async function isLawyerAddress(address: string): Promise<boolean> {
   if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) {
     throw new Error('trusted contract configuration unavailable');
   }
-  await assertExpectedRpcChain();
-  if (!await isTrustedContractAddress()) {
+  await assertExpectedRpcChain(authRoleRpcProvider);
+  if (!await isTrustedContractAddress(authRoleRpcProvider)) {
     throw new Error('trusted contract verification unavailable');
   }
   const contract = new Contract(
     CONTRACT_ADDRESS,
     ['function isLawyer(address) view returns (bool)'],
-    rpcProvider,
+    authRoleRpcProvider,
   );
   return Boolean(await contract['isLawyer'](address));
 }
@@ -1441,19 +1474,21 @@ function hasTrustedDeploymentConfiguration(): boolean {
   });
 }
 
-async function assertExpectedRpcChain(): Promise<bigint> {
+async function assertExpectedRpcChain(provider: JsonRpcProvider = rpcProvider): Promise<bigint> {
   if (CHAIN_ID === null || !hasTrustedDeploymentConfiguration()) {
     throw new Error('trusted chain and contract configuration unavailable');
   }
-  return verifyRpcChainId(CHAIN_ID, () => rpcProvider.send('eth_chainId', []));
+  return verifyRpcChainId(CHAIN_ID, () => provider.send('eth_chainId', []));
 }
 
-async function isTrustedContractAddress(): Promise<boolean> {
+async function isTrustedContractAddress(
+  provider: JsonRpcProvider = rpcProvider,
+): Promise<boolean> {
   if (!CONTRACT_ADDRESS || !TRUSTED_CONTRACT_ADDRESS || !TRUSTED_RUNTIME_BYTECODE_HASH) return false;
   if (!hasTrustedDeploymentConfiguration()) return false;
   const trustedAddress = TRUSTED_CONTRACT_ADDRESS;
   const trustedRuntimeHash = TRUSTED_RUNTIME_BYTECODE_HASH;
-  const code = await rpcProvider.getCode(trustedAddress);
+  const code = await provider.getCode(trustedAddress);
   if (!code || code === '0x') return false;
   return keccak256(code).toLowerCase() === trustedRuntimeHash.toLowerCase();
 }
@@ -1935,49 +1970,95 @@ app.post('/api/auth/logout', authLimiter, async (req: Request, res: Response) =>
   res.json({ loggedOut: true });
 });
 
-app.get('/api/auth/session', requireSession, async (req: Request, res: Response) => {
-  const session = (req as Request & { session: Session }).session;
-  session.address = String(session.address).trim().toLowerCase();
+type SessionRole = 'admin' | 'lawyer' | 'pending-lawyer' | 'citizen';
+type SessionRoleLookupStage = 'admin' | 'lawyer' | 'applications';
+
+class SessionRoleLookupTimeoutError extends Error {
+  constructor(readonly stage: SessionRoleLookupStage) {
+    super('authentication session role lookup timed out');
+    this.name = 'TimeoutError';
+  }
+}
+
+function withSessionRoleLookupTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  getStage: () => SessionRoleLookupStage,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(
+      () => reject(new SessionRoleLookupTimeoutError(getStage())),
+      timeoutMs,
+    );
+  });
+  return Promise.race([operation, timeoutPromise]).finally(() => {
+    if (timeout) clearTimeout(timeout);
+  });
+}
+
+async function lookupSessionRole(
+  address: string,
+  setStage: (stage: SessionRoleLookupStage) => void,
+): Promise<SessionRole> {
+  setStage('admin');
   try {
-    const adminStatus = await getAdminAddressStatus(session.address);
+    const adminStatus = await getAdminAddressStatus(address);
     if (adminStatus === 'unknown') {
-      console.error('admin role lookup failed', formatRoleLookupError(new Error('administrator role verification unavailable')));
-      res.status(503).json({ error: 'role lookup unavailable' });
-      return;
+      throw new Error('administrator role verification unavailable');
     }
-    if (adminStatus === 'verified-admin') {
-      res.json({ address: session.address, expiresAt: session.expiresAt, role: 'admin' });
-      return;
-    }
+    if (adminStatus === 'verified-admin') return 'admin';
   } catch (error) {
     console.error('admin role lookup failed', formatRoleLookupError(error));
-    res.status(503).json({ error: 'role lookup unavailable' });
-    return;
+    throw error;
   }
 
+  setStage('lawyer');
   try {
-    if (await isLawyerAddress(session.address)) {
-      res.json({ address: session.address, expiresAt: session.expiresAt, role: 'lawyer' });
-      return;
-    }
+    if (await isLawyerAddress(address)) return 'lawyer';
   } catch (error) {
     console.error('lawyer role lookup failed', formatRoleLookupError(error));
   }
 
+  setStage('applications');
   try {
     const apps = await readAppsDatabase();
-    const pending = apps.some(
+    return apps.some(
       (application) =>
-        application.walletAddress.trim().toLowerCase() === session.address.toLowerCase()
+        application.walletAddress.trim().toLowerCase() === address.toLowerCase()
         && application.status === 'pending',
+    ) ? 'pending-lawyer' : 'citizen';
+  } catch (error) {
+    console.error('lawyer application role lookup failed', formatRoleLookupError(error));
+    throw error;
+  }
+}
+
+app.get('/api/auth/session', requireSession, async (req: Request, res: Response) => {
+  const session = (req as Request & { session: Session }).session;
+  session.address = String(session.address).trim().toLowerCase();
+  let stage: SessionRoleLookupStage = 'admin';
+  const timeoutMs = NODE_ENV === 'test' && sessionRoleLookupTimeoutOverrideForTests !== null
+    ? sessionRoleLookupTimeoutOverrideForTests
+    : AUTH_SESSION_ROLE_LOOKUP_TIMEOUT_MS;
+  try {
+    const role = await withSessionRoleLookupTimeout(
+      lookupSessionRole(session.address, (currentStage) => { stage = currentStage; }),
+      timeoutMs,
+      () => stage,
     );
     res.json({
       address: session.address,
       expiresAt: session.expiresAt,
-      role: pending ? 'pending-lawyer' : 'citizen',
+      role,
     });
   } catch (error) {
-    console.error('lawyer application role lookup failed', formatRoleLookupError(error));
+    if (error instanceof SessionRoleLookupTimeoutError) {
+      console.error('authentication session role lookup timed out', {
+        stage: error.stage,
+        timeoutMs,
+      });
+    }
     res.status(503).json({ error: 'role lookup unavailable' });
   }
 });
