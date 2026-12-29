@@ -4,6 +4,7 @@ import {
   JsonRpcProvider,
   JsonRpcResult,
 } from 'ethers';
+import type { Networkish } from 'ethers';
 import {
   calculateRpcRetryDelayMs,
   isRpcRateLimitResponse,
@@ -31,10 +32,15 @@ export class RateLimitedJsonRpcProvider extends JsonRpcProvider {
     url: string,
     minimumIntervalMs: number,
     sharedRequestGate?: SharedRpcRequestGate,
+    network?: Networkish,
+    requestTimeoutMs = 20 * 60_000,
   ) {
+    if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) {
+      throw new Error('RPC request timeout must be a positive safe integer');
+    }
     const scheduler = new RpcRequestScheduler(minimumIntervalMs);
     const request = new FetchRequest(url);
-    request.timeout = 20 * 60_000;
+    request.timeout = requestTimeoutMs;
     request.setThrottleParams({ maxAttempts: RPC_MAX_ATTEMPTS });
     request.retryFunc = async () => false;
     let retryAttempt = 0;
@@ -65,7 +71,11 @@ export class RateLimitedJsonRpcProvider extends JsonRpcProvider {
       );
       return response.throwThrottleError('RPC provider rate limited', delay);
     };
-    super(request, undefined, { batchMaxCount: 1, batchStallTime: 0 });
+    super(request, network, {
+      batchMaxCount: 1,
+      batchStallTime: 0,
+      ...(network !== undefined ? { staticNetwork: true } : {}),
+    });
     this.scheduler = scheduler;
     this.sharedRequestGate = sharedRequestGate;
   }

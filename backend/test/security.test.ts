@@ -23,6 +23,7 @@ let configureSessionPersistenceForTests: (
   persist: (tokenHash: string, address: string, expiresAt: number) => Promise<void>,
 ) => () => void;
 let configureAuthChallengeStoreForTests: (store: AuthChallengeStore) => () => void;
+let configureSessionRoleLookupTimeoutForTests: (timeoutMs: number) => () => void;
 let configureRoleLookupForTests: (verifiers: {
   admin?: (address: string) => Promise<boolean | 'verified-admin' | 'verified-not-admin' | 'unknown'>;
   lawyer?: (address: string) => Promise<boolean>;
@@ -59,6 +60,7 @@ before(async () => {
     formatSessionStorageError,
     configureSessionPersistenceForTests,
     configureAuthChallengeStoreForTests,
+    configureSessionRoleLookupTimeoutForTests,
     configureRoleLookupForTests,
   } = server);
   const testChallenges = new Map<string, { nonce: string; expiresAt: number }>();
@@ -166,6 +168,34 @@ test('session probe returns authenticated address and admin role', async () => {
   assert.equal(probe.body.role, 'admin');
   assert.equal(typeof probe.body.expiresAt, 'number');
   process.env.ADMIN_ADDRESS = '0x0000000000000000000000000000000000000001';
+});
+
+test('session role lookup timeout returns 503 promptly with safe diagnostics', async () => {
+  const wallet = Wallet.createRandom();
+  const restoreTimeout = configureSessionRoleLookupTimeoutForTests(20);
+  const restoreRoleLookup = configureRoleLookupForTests({
+    admin: () => new Promise(() => {}),
+  });
+  const originalConsoleError = console.error;
+  const logs: unknown[][] = [];
+  console.error = (...args: unknown[]) => { logs.push(args); };
+  try {
+    const cookie = await authenticateBrowser(wallet);
+    const response = await request
+      .get('/api/auth/session')
+      .set('Origin', browserOrigin)
+      .set('Cookie', cookie);
+    assert.equal(response.status, 503);
+    assert.deepEqual(response.body, { error: 'role lookup unavailable' });
+    const logged = JSON.stringify(logs);
+    assert.match(logged, /authentication session role lookup timed out/);
+    assert.match(logged, /"stage":"admin"/);
+    assert.doesNotMatch(logged, new RegExp(`${wallet.address}|${cookie.split('=')[1]}`));
+  } finally {
+    console.error = originalConsoleError;
+    restoreRoleLookup();
+    restoreTimeout();
+  }
 });
 
 test('health remains a liveness check and readiness fails closed without PostgreSQL', async () => {
