@@ -25,6 +25,11 @@ import { Pool, PoolClient } from 'pg';
 import { Readable } from 'stream';
 import { applyBackendMigrations } from './database-migrations';
 import {
+  ContractMetadata,
+  hasTrustedDeploymentConfiguration as validateTrustedDeploymentConfiguration,
+  loadContractMetadata,
+} from './trusted-deployment';
+import {
   AuthChallenge,
   AuthChallengeStore,
   createPostgresAuthChallengeStore,
@@ -180,15 +185,7 @@ if (
 const RPC_MIN_INTERVAL_MS = parsedRpcInterval;
 const RPC_QUOTA_CONFIG = parseRpcQuotaConfig(process.env);
 const ROOT = __dirname;
-const contractMetadataPath = path.join(ROOT, '..', 'frontend', 'src', 'assets', 'PropertyProof.json');
-const contractMetadata = fs.existsSync(contractMetadataPath)
-  ? JSON.parse(fs.readFileSync(contractMetadataPath, 'utf-8')) as {
-    address?: string;
-    expectedAddress?: string;
-    runtimeBytecodeHash?: string;
-    chainId?: number;
-  }
-  : {};
+const contractMetadata: ContractMetadata = loadContractMetadata(ROOT, IS_PRODUCTION);
 const TRUSTED_CONTRACT_ADDRESS = process.env.TRUSTED_CONTRACT_ADDRESS
   ?? contractMetadata.expectedAddress
   ?? contractMetadata.address;
@@ -1434,30 +1431,13 @@ async function isLawyerAddress(address: string): Promise<boolean> {
 }
 
 function hasTrustedDeploymentConfiguration(): boolean {
-  if (
-    CHAIN_ID === null
-    || !CONTRACT_ADDRESS
-    || !TRUSTED_CONTRACT_ADDRESS
-    || !TRUSTED_RUNTIME_BYTECODE_HASH
-    || !contractMetadata.expectedAddress
-    || !contractMetadata.runtimeBytecodeHash
-    || !/^0x[0-9a-f]{64}$/i.test(TRUSTED_RUNTIME_BYTECODE_HASH)
-    || !/^0x[0-9a-f]{64}$/i.test(contractMetadata.runtimeBytecodeHash)
-    || !Number.isSafeInteger(contractMetadata.chainId)
-    || BigInt(contractMetadata.chainId!) !== CHAIN_ID
-    || !isAddress(CONTRACT_ADDRESS)
-    || !isAddress(TRUSTED_CONTRACT_ADDRESS)
-    || !isAddress(contractMetadata.expectedAddress)
-    || getAddress(CONTRACT_ADDRESS).toLowerCase()
-      !== getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
-    || getAddress(TRUSTED_CONTRACT_ADDRESS).toLowerCase()
-      !== getAddress(contractMetadata.expectedAddress).toLowerCase()
-    || TRUSTED_RUNTIME_BYTECODE_HASH.toLowerCase()
-      !== contractMetadata.runtimeBytecodeHash.toLowerCase()
-  ) {
-    return false;
-  }
-  return true;
+  return validateTrustedDeploymentConfiguration({
+    chainId: CHAIN_ID,
+    contractAddress: CONTRACT_ADDRESS,
+    trustedContractAddress: TRUSTED_CONTRACT_ADDRESS,
+    trustedRuntimeBytecodeHash: TRUSTED_RUNTIME_BYTECODE_HASH,
+    metadata: contractMetadata,
+  });
 }
 
 async function assertExpectedRpcChain(): Promise<bigint> {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { get } from 'node:http';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -94,6 +94,28 @@ test('importing server does not start the HTTP listener', async () => {
   } finally {
     await stopChild(child);
   }
+});
+
+test('production-mode startup accepts bundled trusted Sepolia metadata', () => {
+  const result = spawnSync(
+    process.execPath,
+    ['-e', "require('./dist/server.js')"],
+    {
+      cwd: backendDirectory,
+      env: {
+        ...testEnvironment(),
+        COMPOSER_DB_URL: 'production-mode-validation',
+        CHAIN_ID: '11155111',
+        RPC_URL: 'https://sepolia.example.invalid',
+        TRUSTED_CONTRACT_ADDRESS: '0x4A2d30fB4AF5e53AaF7444Ef5e066F8c21292A39',
+        TRUSTED_RUNTIME_BYTECODE_HASH:
+          '0x3efbeb2da39c9318757e9da00c81767f4d165b4235c2e88efed0b7db4717ea41',
+      },
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /trusted contract metadata does not match/);
 });
 
 for (const [description, entrypoint] of [
