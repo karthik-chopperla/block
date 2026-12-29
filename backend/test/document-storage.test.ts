@@ -110,7 +110,7 @@ test('S3 adapter rejects non-HTTPS bindings', () => {
   );
 });
 
-test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated listing', async () => {
+test('S3 adapter uses supported one-item listing for readiness and document operations', async () => {
   const commands: Array<{ kind: string; input: Record<string, unknown> }> = [];
   const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
   class FakeClient {
@@ -152,9 +152,6 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
     DeleteObjectCommand: class extends FakeCommand {
       constructor(input: Record<string, unknown>) { super('delete', input); }
     } as never,
-    HeadBucketCommand: class extends FakeCommand {
-      constructor(input: Record<string, unknown>) { super('head', input); }
-    } as never,
     ListObjectsV2Command: class extends FakeCommand {
       constructor(input: Record<string, unknown>) { super('list', input); }
     } as never,
@@ -174,9 +171,11 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
   assert.equal(page.continuationToken, 'next-page');
   await store.delete('documents/example.pdf');
 
-  assert.deepEqual(commands.map((command) => command.kind), ['put', 'head', 'get', 'list', 'delete']);
+  assert.deepEqual(commands.map((command) => command.kind), ['put', 'list', 'get', 'list', 'delete']);
   assert.equal(commands[0].input.Bucket, binding.bucket);
   assert.equal(commands[1].input.Bucket, binding.bucket);
+  assert.equal(commands[1].input.Prefix, 'documents/');
+  assert.equal(commands[1].input.MaxKeys, 1);
   assert.equal(commands[0].input.ContentType, 'application/pdf');
   assert.equal(commands[3].input.ContinuationToken, 'previous-page');
   assert.equal(commands[3].input.StartAfter, 'documents/previous.pdf');
@@ -208,7 +207,6 @@ test('S3 readiness check aborts a hanging request at its configured timeout', as
     PutObjectCommand: FakeCommand as never,
     GetObjectCommand: FakeCommand as never,
     DeleteObjectCommand: FakeCommand as never,
-    HeadBucketCommand: FakeCommand as never,
     ListObjectsV2Command: FakeCommand as never,
   });
 
@@ -254,7 +252,6 @@ test('Object Store readiness errors expose safe categories but not provider deta
     PutObjectCommand: FakeCommand as never,
     GetObjectCommand: FakeCommand as never,
     DeleteObjectCommand: FakeCommand as never,
-    HeadBucketCommand: FakeCommand as never,
     ListObjectsV2Command: FakeCommand as never,
   });
 

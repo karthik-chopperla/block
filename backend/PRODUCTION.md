@@ -95,8 +95,10 @@ authentication checks. Sessions are delivered in an HttpOnly cookie.
 ## Health and readiness
 
 `GET /api/health` is a liveness endpoint and does not check dependencies.
-`GET /api/ready` performs bounded PostgreSQL and Object Store availability checks and returns
-`503` if either dependency is unavailable. The source does not configure Prisma Composer's
+`GET /api/ready` performs bounded PostgreSQL and Object Store availability checks. The Object
+Store check lists at most one key under `documents/` with `ListObjectsV2`, a non-mutating
+operation supported by Composer's S3-compatible storage endpoint. It returns `503` if either
+dependency is unavailable. The source does not configure Prisma Composer's
 deployment health-check path; configure and verify the platform to use `/api/ready` if readiness
 gating is required. Do not treat successful local endpoint tests as evidence of platform wiring.
 
