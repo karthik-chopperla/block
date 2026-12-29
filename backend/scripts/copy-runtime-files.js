@@ -35,6 +35,11 @@ copyAndVerify(
   path.join(distDirectory, 'migrations', '003_auth_challenges.sql'),
 );
 
+copyAndVerify(
+  path.join(backendDirectory, '..', 'frontend', 'src', 'assets', 'PropertyProof.json'),
+  path.join(distDirectory, 'deployment', 'PropertyProof.json'),
+);
+
 const composerEntrypoint = path.join(distDirectory, 'composer-entry.js');
 if (!fs.existsSync(composerEntrypoint)) {
   throw new Error(`Build artifact is missing Composer entrypoint: ${composerEntrypoint}`);
