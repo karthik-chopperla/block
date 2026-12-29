@@ -39,6 +39,7 @@ import {
   ComposerS3Binding,
   createS3DocumentObjectStore,
   documentObjectKey,
+  formatObjectStoreError,
   PrivateDocumentObjectStore,
 } from './document-object-store';
 import {
@@ -1821,7 +1822,10 @@ app.get('/api/ready', async (_req, res) => {
       documentObjectStore.checkAvailability(READINESS_DEPENDENCY_TIMEOUT_MS),
     );
   } catch (error) {
-    console.warn('backend object store readiness check failed', formatSessionStorageError(error));
+    console.warn('backend object store readiness check failed', {
+      operation: 'HeadBucketCommand',
+      ...formatObjectStoreError(error),
+    });
     res.status(503).json({ ready: false, service: 'property-proof-backend' });
     return;
   }

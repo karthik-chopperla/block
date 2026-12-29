@@ -25,6 +25,23 @@ export interface StoredDocumentObject {
   lastModified: Date | null;
 }
 
+export type ObjectStoreFailureCategory =
+  | 'access_denied'
+  | 'authentication'
+  | 'bucket_not_found_or_hidden'
+  | 'connectivity'
+  | 'credentials_unavailable'
+  | 'endpoint_or_region'
+  | 'service_unavailable'
+  | 'timeout'
+  | 'unsupported_operation'
+  | 'unknown';
+
+export interface ObjectStoreErrorDiagnostic {
+  category: ObjectStoreFailureCategory;
+  httpStatusCode?: number;
+}
+
 interface S3ClientConfig {
   region: string;
   endpoint: string;
@@ -71,6 +88,82 @@ export class ObjectCleanupFailure extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+function safeReadProperty(value: unknown, property: string): unknown {
+  if (!isRecord(value)) return undefined;
+  try {
+    return value[property];
+  } catch {
+    return undefined;
+  }
+}
+
+const OBJECT_STORE_ERROR_CATEGORIES = new Map<string, ObjectStoreFailureCategory>([
+  ['AccessDenied', 'access_denied'],
+  ['Forbidden', 'access_denied'],
+  ['InvalidAccessKeyId', 'authentication'],
+  ['InvalidToken', 'authentication'],
+  ['SignatureDoesNotMatch', 'authentication'],
+  ['ExpiredToken', 'authentication'],
+  ['CredentialsProviderError', 'credentials_unavailable'],
+  ['NoSuchBucket', 'bucket_not_found_or_hidden'],
+  ['NotFound', 'bucket_not_found_or_hidden'],
+  ['ENOTFOUND', 'connectivity'],
+  ['EAI_AGAIN', 'connectivity'],
+  ['ECONNREFUSED', 'connectivity'],
+  ['ECONNRESET', 'connectivity'],
+  ['NetworkingError', 'connectivity'],
+  ['TimeoutError', 'timeout'],
+  ['ObjectStoreTimeoutError', 'timeout'],
+  ['ETIMEDOUT', 'timeout'],
+  ['RequestTimeout', 'timeout'],
+  ['PermanentRedirect', 'endpoint_or_region'],
+  ['AuthorizationHeaderMalformed', 'endpoint_or_region'],
+  ['InvalidEndpoint', 'endpoint_or_region'],
+  ['InternalError', 'service_unavailable'],
+  ['ServiceUnavailable', 'service_unavailable'],
+  ['SlowDown', 'service_unavailable'],
+  ['NotImplemented', 'unsupported_operation'],
+  ['UnsupportedOperation', 'unsupported_operation'],
+]);
+
+export function formatObjectStoreError(error: unknown): ObjectStoreErrorDiagnostic {
+  let current = error;
+  let httpStatusCode: number | undefined;
+  for (let depth = 0; current !== undefined && depth < 4; depth += 1) {
+    const metadata = safeReadProperty(current, '$metadata');
+    const status = safeReadProperty(metadata, 'httpStatusCode');
+    if (
+      httpStatusCode === undefined
+      && typeof status === 'number'
+      && Number.isInteger(status)
+      && status >= 100
+      && status <= 599
+    ) {
+      httpStatusCode = status;
+    }
+
+    for (const property of ['name', 'code', 'Code', 'errno']) {
+      const identifier = safeReadProperty(current, property);
+      if (typeof identifier !== 'string') continue;
+      const category = OBJECT_STORE_ERROR_CATEGORIES.get(identifier);
+      if (category) return { category, ...(httpStatusCode ? { httpStatusCode } : {}) };
+    }
+    current = safeReadProperty(current, 'cause');
+  }
+
+  if (httpStatusCode === 403) return { category: 'access_denied', httpStatusCode };
+  if (httpStatusCode === 404) {
+    return { category: 'bucket_not_found_or_hidden', httpStatusCode };
+  }
+  if (httpStatusCode !== undefined && httpStatusCode >= 500) {
+    return { category: 'service_unavailable', httpStatusCode };
+  }
+  return {
+    category: 'unknown',
+    ...(httpStatusCode ? { httpStatusCode } : {}),
+  };
 }
 
 function isObjectNotFound(error: unknown): boolean {
@@ -157,7 +250,9 @@ export function createS3DocumentObjectStore(
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => {
           controller.abort();
-          reject(new Error('Object Store availability check timed out'));
+          const error = new Error('Object Store availability check timed out');
+          error.name = 'ObjectStoreTimeoutError';
+          reject(error);
         }, timeoutMs);
       });
       try {

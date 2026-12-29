@@ -5,6 +5,7 @@ import { PDFDocument } from 'pdf-lib';
 import {
   ComposerS3Binding,
   createS3DocumentObjectStore,
+  formatObjectStoreError,
   ObjectCleanupFailure,
   PrivateDocumentObjectStore,
   StoredDocumentObject,
@@ -175,6 +176,7 @@ test('S3 adapter uses private PutObject, GetObject, DeleteObject, and paginated 
 
   assert.deepEqual(commands.map((command) => command.kind), ['put', 'head', 'get', 'list', 'delete']);
   assert.equal(commands[0].input.Bucket, binding.bucket);
+  assert.equal(commands[1].input.Bucket, binding.bucket);
   assert.equal(commands[0].input.ContentType, 'application/pdf');
   assert.equal(commands[3].input.ContinuationToken, 'previous-page');
   assert.equal(commands[3].input.StartAfter, 'documents/previous.pdf');
@@ -210,8 +212,100 @@ test('S3 readiness check aborts a hanging request at its configured timeout', as
     ListObjectsV2Command: FakeCommand as never,
   });
 
-  await assert.rejects(store.checkAvailability(10), /availability check timed out/);
+  await assert.rejects(
+    store.checkAvailability(10),
+    (error: unknown) => {
+      assert.match(error instanceof Error ? error.message : '', /availability check timed out/);
+      assert.deepEqual(formatObjectStoreError(error), { category: 'timeout' });
+      return true;
+    },
+  );
   assert.equal(observedSignal?.aborted, true);
+});
+
+test('Object Store readiness errors expose safe categories but not provider details', async () => {
+  class FailingClient {
+    constructor(_config: unknown) {}
+    async send(): Promise<unknown> {
+      throw Object.assign(
+        new Error([
+          'Authorization: Bearer bearer-secret',
+          'https://storage.example.test/bucket?signature=signed-secret',
+          'access-key-secret',
+        ].join(' ')),
+        {
+          name: 'AccessDenied',
+          code: 'AccessDenied',
+          $metadata: { httpStatusCode: 403 },
+        },
+      );
+    }
+  }
+  class FakeCommand {
+    constructor(_input: Record<string, unknown>) {}
+  }
+  const store = createS3DocumentObjectStore({
+    url: 'https://objects.example.test',
+    bucket: 'private-documents',
+    accessKeyId: 'test-access-key',
+    secretAccessKey: 'test-secret-key',
+  }, {
+    S3Client: FailingClient as never,
+    PutObjectCommand: FakeCommand as never,
+    GetObjectCommand: FakeCommand as never,
+    DeleteObjectCommand: FakeCommand as never,
+    HeadBucketCommand: FakeCommand as never,
+    ListObjectsV2Command: FakeCommand as never,
+  });
+
+  await assert.rejects(
+    store.checkAvailability(100),
+    (error: unknown) => {
+      const diagnostic = formatObjectStoreError(error);
+      assert.deepEqual(diagnostic, {
+        category: 'access_denied',
+        httpStatusCode: 403,
+      });
+      assert.doesNotMatch(
+        JSON.stringify(diagnostic),
+        /bearer-secret|signed-secret|access-key-secret|storage\.example\.test/i,
+      );
+      return true;
+    },
+  );
+});
+
+test('Object Store readiness classifies connectivity, endpoint, and unknown errors safely', () => {
+  assert.deepEqual(
+    formatObjectStoreError(Object.assign(new Error('private connection detail'), {
+      code: 'ECONNRESET',
+    })),
+    { category: 'connectivity' },
+  );
+  assert.deepEqual(
+    formatObjectStoreError(Object.assign(new Error('private endpoint detail'), {
+      name: 'PermanentRedirect',
+      $metadata: { httpStatusCode: 301 },
+    })),
+    { category: 'endpoint_or_region', httpStatusCode: 301 },
+  );
+  assert.deepEqual(
+    formatObjectStoreError(Object.assign(new Error('private bucket detail'), {
+      name: 'NoSuchBucket',
+      $metadata: { httpStatusCode: 404 },
+    })),
+    { category: 'bucket_not_found_or_hidden', httpStatusCode: 404 },
+  );
+  assert.deepEqual(
+    formatObjectStoreError(Object.assign(new Error('private API detail'), {
+      name: 'NotImplemented',
+    })),
+    { category: 'unsupported_operation' },
+  );
+  assert.deepEqual(
+    formatObjectStoreError(new Error('private provider response')),
+    { category: 'unknown' },
+  );
 });
 
 test('PDF validation parses structure and retrieved-byte integrity rejects mismatches', async () => {
