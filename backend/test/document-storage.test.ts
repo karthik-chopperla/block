@@ -265,6 +265,7 @@ test('Object Store readiness errors expose safe categories but not provider deta
       assert.deepEqual(diagnostic, {
         category: 'access_denied',
         httpStatusCode: 403,
+        providerCode: 'AccessDenied',
       });
       assert.doesNotMatch(
         JSON.stringify(diagnostic),
@@ -287,14 +288,22 @@ test('Object Store readiness classifies connectivity, endpoint, and unknown erro
       name: 'PermanentRedirect',
       $metadata: { httpStatusCode: 301 },
     })),
-    { category: 'endpoint_or_region', httpStatusCode: 301 },
+    {
+      category: 'endpoint_or_region',
+      httpStatusCode: 301,
+      providerCode: 'PermanentRedirect',
+    },
   );
   assert.deepEqual(
     formatObjectStoreError(Object.assign(new Error('private bucket detail'), {
       name: 'NoSuchBucket',
       $metadata: { httpStatusCode: 404 },
     })),
-    { category: 'bucket_not_found_or_hidden', httpStatusCode: 404 },
+    {
+      category: 'bucket_not_found_or_hidden',
+      httpStatusCode: 404,
+      providerCode: 'NoSuchBucket',
+    },
   );
   assert.deepEqual(
     formatObjectStoreError(Object.assign(new Error('private API detail'), {
@@ -306,6 +315,53 @@ test('Object Store readiness classifies connectivity, endpoint, and unknown erro
     formatObjectStoreError(new Error('private provider response')),
     { category: 'unknown' },
   );
+});
+
+test('Object Store diagnostics classify allow-listed S3 HTTP 400 error codes safely', () => {
+  const cases = [
+    ['InvalidRequest', 'malformed_request'],
+    ['InvalidBucketName', 'bucket_invalid'],
+    ['AuthorizationHeaderMalformed', 'endpoint_or_region'],
+    ['NotImplemented', 'unsupported_operation'],
+  ] as const;
+
+  for (const [providerCode, category] of cases) {
+    assert.deepEqual(
+      formatObjectStoreError(Object.assign(new Error('private response body'), {
+        name: providerCode,
+        $metadata: {
+          httpStatusCode: 400,
+          requestId: 'request-123:abc',
+          extendedRequestId: 'Abc+/123=',
+        },
+      })),
+      {
+        category,
+        httpStatusCode: 400,
+        providerCode,
+        requestId: 'request-123:abc',
+        extendedRequestId: 'Abc+/123=',
+      },
+    );
+  }
+
+  const genericBadRequest = formatObjectStoreError(Object.assign(
+    new Error('must not be logged'),
+    {
+      name: '400',
+      $metadata: {
+        httpStatusCode: 400,
+        requestId: 'request-456',
+        extendedRequestId: 'unsafe value with spaces',
+      },
+    },
+  ));
+  assert.deepEqual(genericBadRequest, {
+    category: 'unknown',
+    httpStatusCode: 400,
+    requestId: 'request-456',
+  });
+  assert.doesNotMatch(JSON.stringify(genericBadRequest), /must not be logged|unsafe value/);
 });
 
 test('PDF validation parses structure and retrieved-byte integrity rejects mismatches', async () => {

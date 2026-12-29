@@ -29,9 +29,11 @@ export type ObjectStoreFailureCategory =
   | 'access_denied'
   | 'authentication'
   | 'bucket_not_found_or_hidden'
+  | 'bucket_invalid'
   | 'connectivity'
   | 'credentials_unavailable'
   | 'endpoint_or_region'
+  | 'malformed_request'
   | 'service_unavailable'
   | 'timeout'
   | 'unsupported_operation'
@@ -40,6 +42,9 @@ export type ObjectStoreFailureCategory =
 export interface ObjectStoreErrorDiagnostic {
   category: ObjectStoreFailureCategory;
   httpStatusCode?: number;
+  providerCode?: string;
+  requestId?: string;
+  extendedRequestId?: string;
 }
 
 interface S3ClientConfig {
@@ -109,6 +114,8 @@ const OBJECT_STORE_ERROR_CATEGORIES = new Map<string, ObjectStoreFailureCategory
   ['CredentialsProviderError', 'credentials_unavailable'],
   ['NoSuchBucket', 'bucket_not_found_or_hidden'],
   ['NotFound', 'bucket_not_found_or_hidden'],
+  ['InvalidBucketName', 'bucket_invalid'],
+  ['InvalidBucket', 'bucket_invalid'],
   ['ENOTFOUND', 'connectivity'],
   ['EAI_AGAIN', 'connectivity'],
   ['ECONNREFUSED', 'connectivity'],
@@ -120,7 +127,13 @@ const OBJECT_STORE_ERROR_CATEGORIES = new Map<string, ObjectStoreFailureCategory
   ['RequestTimeout', 'timeout'],
   ['PermanentRedirect', 'endpoint_or_region'],
   ['AuthorizationHeaderMalformed', 'endpoint_or_region'],
+  ['IncorrectEndpoint', 'endpoint_or_region'],
+  ['InvalidRegion', 'endpoint_or_region'],
   ['InvalidEndpoint', 'endpoint_or_region'],
+  ['BadRequest', 'malformed_request'],
+  ['InvalidArgument', 'malformed_request'],
+  ['InvalidRequest', 'malformed_request'],
+  ['MalformedXML', 'malformed_request'],
   ['InternalError', 'service_unavailable'],
   ['ServiceUnavailable', 'service_unavailable'],
   ['SlowDown', 'service_unavailable'],
@@ -128,9 +141,35 @@ const OBJECT_STORE_ERROR_CATEGORIES = new Map<string, ObjectStoreFailureCategory
   ['UnsupportedOperation', 'unsupported_operation'],
 ]);
 
+function safeRequestId(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string'
+    || value.length < 1
+    || value.length > 128
+    || !/^[A-Za-z0-9._:-]+$/.test(value)
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
+function safeExtendedRequestId(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string'
+    || value.length < 1
+    || value.length > 256
+    || !/^[A-Za-z0-9+/=_-]+$/.test(value)
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
 export function formatObjectStoreError(error: unknown): ObjectStoreErrorDiagnostic {
   let current = error;
   let httpStatusCode: number | undefined;
+  let requestId: string | undefined;
+  let extendedRequestId: string | undefined;
   for (let depth = 0; current !== undefined && depth < 4; depth += 1) {
     const metadata = safeReadProperty(current, '$metadata');
     const status = safeReadProperty(metadata, 'httpStatusCode');
@@ -143,26 +182,45 @@ export function formatObjectStoreError(error: unknown): ObjectStoreErrorDiagnost
     ) {
       httpStatusCode = status;
     }
+    requestId ??= safeRequestId(safeReadProperty(metadata, 'requestId'));
+    extendedRequestId ??= safeExtendedRequestId(safeReadProperty(metadata, 'extendedRequestId'));
 
     for (const property of ['name', 'code', 'Code', 'errno']) {
       const identifier = safeReadProperty(current, property);
       if (typeof identifier !== 'string') continue;
       const category = OBJECT_STORE_ERROR_CATEGORIES.get(identifier);
-      if (category) return { category, ...(httpStatusCode ? { httpStatusCode } : {}) };
+      if (category) {
+        return {
+          category,
+          ...(httpStatusCode ? { httpStatusCode } : {}),
+          ...(httpStatusCode !== undefined && property !== 'errno'
+            ? { providerCode: identifier }
+            : {}),
+          ...(requestId ? { requestId } : {}),
+          ...(extendedRequestId ? { extendedRequestId } : {}),
+        };
+      }
     }
     current = safeReadProperty(current, 'cause');
   }
 
-  if (httpStatusCode === 403) return { category: 'access_denied', httpStatusCode };
+  const diagnosticMetadata = {
+    ...(httpStatusCode ? { httpStatusCode } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(extendedRequestId ? { extendedRequestId } : {}),
+  };
+  if (httpStatusCode === 403) {
+    return { category: 'access_denied', ...diagnosticMetadata };
+  }
   if (httpStatusCode === 404) {
-    return { category: 'bucket_not_found_or_hidden', httpStatusCode };
+    return { category: 'bucket_not_found_or_hidden', ...diagnosticMetadata };
   }
   if (httpStatusCode !== undefined && httpStatusCode >= 500) {
-    return { category: 'service_unavailable', httpStatusCode };
+    return { category: 'service_unavailable', ...diagnosticMetadata };
   }
   return {
     category: 'unknown',
-    ...(httpStatusCode ? { httpStatusCode } : {}),
+    ...diagnosticMetadata,
   };
 }
 
