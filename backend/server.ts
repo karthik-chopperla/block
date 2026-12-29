@@ -26,6 +26,10 @@ import { Pool, PoolClient } from 'pg';
 import { Readable } from 'stream';
 import { applyBackendMigrations } from './database-migrations';
 import {
+  logStartupFailure,
+  runStartupStage,
+} from './startup-diagnostics';
+import {
   ContractMetadata,
   hasTrustedDeploymentConfiguration as validateTrustedDeploymentConfiguration,
   loadContractMetadata,
@@ -5507,7 +5511,7 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 export { app, mutateApplications, readApps, reconcileOwnership, getVerifiedCurrentOwner };
 
 function handleStartupFailure(error: unknown): never {
-  console.error(error instanceof Error ? 'backend startup failed' : 'startup failed');
+  logStartupFailure(error);
   process.exit(1);
 }
 
@@ -5598,8 +5602,9 @@ export function formatSessionStorageError(error: unknown): {
 }
 
 export async function startServer(port = PORT, host = HOST): Promise<Server> {
-  if (pool) {
-    await applyBackendMigrations(pool, path.join(__dirname, 'migrations'));
+  const startupPool = pool;
+  if (startupPool) {
+    await applyBackendMigrations(startupPool, path.join(__dirname, 'migrations'));
     void reconcilePendingPropertyTransactionsOnStartup();
     let syncBudgetPauseLogged = false;
     const synchronizePropertyEvents = () => {
@@ -5635,15 +5640,18 @@ export async function startServer(port = PORT, host = HOST): Promise<Server> {
     void cleanupExpiredSessions();
   }, 60 * 60 * 1000).unref();
 
-  return new Promise((resolve, reject) => {
-    const server = app.listen(port, host, () => {
-      server.removeListener('error', reject);
-      const protocol = NODE_ENV === 'production' ? 'https' : 'http';
-      console.log(`property-proof-backend listening on ${protocol}://${host}:${port}`);
-      resolve(server);
-    });
-    server.once('error', reject);
-  });
+  return runStartupStage(
+    'http.listener.start',
+    () => new Promise((resolve, reject) => {
+      const server = app.listen(port, host, () => {
+        server.removeListener('error', reject);
+        const protocol = NODE_ENV === 'production' ? 'https' : 'http';
+        console.log(`property-proof-backend listening on ${protocol}://${host}:${port}`);
+        resolve(server);
+      });
+      server.once('error', reject);
+    }),
+  );
 }
 
 if (require.main === module) {
