@@ -162,4 +162,6 @@ test('Composer entrypoint exits non-zero and logs when listener startup fails', 
   });
   assert.equal(result.code, 1);
   assert.match(result.stderr, /backend startup failed/);
+  assert.match(result.stderr, /stage: 'http\.listener\.start'/);
+  assert.match(result.stderr, /category: 'listener-error'/);
 });

@@ -1,6 +1,7 @@
-import { formatSessionStorageError, startServer } from './server';
+import { startServer } from './server';
+import { logStartupFailure } from './startup-diagnostics';
 
 void startServer().catch((error: unknown) => {
-  console.error('backend startup failed', formatSessionStorageError(error));
+  logStartupFailure(error);
   process.exit(1);
 });

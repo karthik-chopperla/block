@@ -1,4 +1,5 @@
 import { Pool, PoolClient } from 'pg';
+import type { StartupStage, StartupStageRunner } from './startup-diagnostics';
 
 export const STARTUP_PROPERTY_TRANSACTION_RECONCILIATION_LOCK =
   'property_transaction_startup_reconciliation';
@@ -7,23 +8,29 @@ export async function withPostgresAdvisoryTransactionLock<T>(
   pool: Pick<Pool, 'connect'>,
   lockName: string,
   operation: (client: PoolClient) => Promise<T>,
+  runStage?: StartupStageRunner,
 ): Promise<T> {
-  const client = await pool.connect();
+  const stage = runStage
+    ?? (async <R>(_name: StartupStage, work: () => Promise<R>) => work());
+  const client = await stage('postgres.pool.connect', () => pool.connect());
   let transactionStarted = false;
   let lockAcquired = false;
   let releaseError: Error | undefined;
 
   try {
-    await client.query('BEGIN');
+    await stage('postgres.transaction.begin', () => client.query('BEGIN'));
     transactionStarted = true;
-    await client.query(
-      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
-      [lockName],
+    await stage(
+      'postgres.advisory-lock.acquire',
+      () => client.query(
+        'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+        [lockName],
+      ),
     );
     lockAcquired = true;
 
     const result = await operation(client);
-    await client.query('COMMIT');
+    await stage('postgres.transaction.commit', () => client.query('COMMIT'));
     transactionStarted = false;
     return result;
   } catch (error) {
