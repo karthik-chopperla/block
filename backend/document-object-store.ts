@@ -71,7 +71,6 @@ interface AwsS3Sdk {
   }) => object;
   GetObjectCommand: new (input: { Bucket: string; Key: string }) => object;
   DeleteObjectCommand: new (input: { Bucket: string; Key: string }) => object;
-  HeadBucketCommand: new (input: { Bucket: string }) => object;
   ListObjectsV2Command: new (input: {
     Bucket: string;
     Prefix: string;
@@ -316,7 +315,11 @@ export function createS3DocumentObjectStore(
       try {
         await Promise.race([
           client.send(
-            new awsSdk.HeadBucketCommand({ Bucket: binding.bucket }),
+            new awsSdk.ListObjectsV2Command({
+              Bucket: binding.bucket,
+              Prefix: 'documents/',
+              MaxKeys: 1,
+            }),
             { abortSignal: controller.signal },
           ),
           timeoutPromise,
